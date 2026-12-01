@@ -8,10 +8,16 @@ from aiogram.filters import Command
 from aiohttp import web
 import aiohttp
 
-# --- TOKEN VA KALITLAR ---
-TELEGRAM_BOT_TOKEN = "8786713515:AAGnN4qNudzmaEv5EGkd2SBsmf9OhPBO7u4"
-GEMINI_AUTH_TOKEN = "AQ.Ab8RN6LcH6Ph3Fb_l5e6DQKOZuuU15HOL-uD3QYy8FL0lry9jw"  # O'zingizning AQ. bilan boshlanadigan kalitingizni shu yerga yozing
+# --- TOKEN VA KALITLAR (environment variables orqali) ---
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+GEMINI_AUTH_TOKEN = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "").strip() or "gemini-flash-lite-latest"
 PORT = int(os.getenv("PORT", 10000))
+
+if not TELEGRAM_BOT_TOKEN or not GEMINI_AUTH_TOKEN:
+    raise SystemExit("TELEGRAM_BOT_TOKEN va GEMINI_API_KEY environment variable lari kerak")
+
+TG_LIMIT = 4000  # Telegram xabari 4096 belgidan oshmasligi kerak
 
 bot = Bot(token=TELEGRAM_BOT_TOKEN)
 dp = Dispatcher()
@@ -23,11 +29,11 @@ SYSTEM_INSTRUCTION = (
 )
 
 async def call_gemini_api(prompt_text: str, image_bytes: bytes = None):
-    # API kalitni URL orqali uzatish usuli (AQ. kalitlari uchun eng to'g'ri yo'l)
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={GEMINI_AUTH_TOKEN}"
-    
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+
     headers = {
-        "Content-Type": "application/json"
+        "Content-Type": "application/json",
+        "x-goog-api-key": GEMINI_AUTH_TOKEN,
     }
     
     parts = [{"text": prompt_text}]
@@ -57,9 +63,10 @@ async def call_gemini_api(prompt_text: str, image_bytes: bytes = None):
         }
     }
     
-    async with aiohttp.ClientSession() as session:
+    timeout = aiohttp.ClientTimeout(total=60)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
         async with session.post(url, headers=headers, json=payload) as response:
-            res_json = await response.json()
+            res_json = await response.json(content_type=None)
             if response.status != 200:
                 raise Exception(f"API xatosi ({response.status}): {res_json}")
             
@@ -67,6 +74,16 @@ async def call_gemini_api(prompt_text: str, image_bytes: bytes = None):
                 return res_json["candidates"][0]["content"]["parts"][0]["text"]
             except (KeyError, IndexError):
                 return "Kutilmagan formatdagi javob keldi."
+
+async def send_long(message: types.Message, text: str):
+    for i in range(0, len(text), TG_LIMIT):
+        await message.answer(text[i:i + TG_LIMIT])
+
+async def safe_delete(chat_id: int, message_id: int):
+    try:
+        await bot.delete_message(chat_id=chat_id, message_id=message_id)
+    except Exception:
+        pass
 
 @dp.message(Command("start"))
 async def start_handler(message: types.Message):
@@ -85,11 +102,12 @@ async def handle_text_message(message: types.Message):
 
     try:
         answer_text = await call_gemini_api(user_text)
-        await bot.delete_message(chat_id=message.chat.id, message_id=processing_msg.message_id)
-        await message.answer(answer_text)
-    except Exception as e:
-        await bot.delete_message(chat_id=message.chat.id, message_id=processing_msg.message_id)
-        await message.answer(f"❌ Xatolik yuz berdi: {str(e)}")
+        await safe_delete(message.chat.id, processing_msg.message_id)
+        await send_long(message, answer_text)
+    except Exception:
+        logging.exception("Matnli so'rovda xatolik")
+        await safe_delete(message.chat.id, processing_msg.message_id)
+        await message.answer("❌ Xatolik yuz berdi. Birozdan keyin qayta urinib ko'ring.")
 
 @dp.message(F.photo)
 async def handle_photo_message(message: types.Message):
@@ -105,11 +123,12 @@ async def handle_photo_message(message: types.Message):
 
         answer_text = await call_gemini_api(caption_text, image_bytes=image_bytes)
 
-        await bot.delete_message(chat_id=message.chat.id, message_id=processing_msg.message_id)
-        await message.answer(answer_text)
-    except Exception as e:
-        await bot.delete_message(chat_id=message.chat.id, message_id=processing_msg.message_id)
-        await message.answer(f"❌ Rasmni o'qishda xatolik yuz berdi: {str(e)}")
+        await safe_delete(message.chat.id, processing_msg.message_id)
+        await send_long(message, answer_text)
+    except Exception:
+        logging.exception("Rasmli so'rovda xatolik")
+        await safe_delete(message.chat.id, processing_msg.message_id)
+        await message.answer("❌ Rasmni o'qishda xatolik yuz berdi. Qayta urinib ko'ring.")
 
 async def handle_ping(request):
     return web.Response(text="Bot ishlayapti!")

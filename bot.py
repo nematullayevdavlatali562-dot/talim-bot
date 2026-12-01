@@ -9,17 +9,22 @@ from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import Command
 from aiohttp import web
 
-# --- TOKEN VA KALITLAR (environment variables orqali) ---
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+# --- TOKEN VA KALITLAR ---
+# Environment variable bo'lsa u ishlatiladi, bo'lmasa quyidagi standart qiymatlar.
+# DIQQAT: bu qiymatlar ochiq repoda. Tez orada almashtirib, faqat env orqali bering.
+DEFAULT_TELEGRAM_TOKEN = "8786713515:AAGnN4qNudzmaEv5EGkd2SBsmf9OhPBO7u4"
+DEFAULT_GEMINI_KEYS = "AQ.Ab8RN6LcH6Ph3Fb_l5e6DQKOZuuU15HOL-uD3QYy8FL0lry9jw"
+
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip() or DEFAULT_TELEGRAM_TOKEN
 # Bir yoki bir nechta kalit, vergul bilan ajratilgan. Ishlaganini o'zi tanlaydi.
-GEMINI_KEYS = [k.strip() for k in os.getenv("GEMINI_API_KEY", "").split(",") if k.strip()]
+GEMINI_KEYS = [k.strip() for k in (os.getenv("GEMINI_API_KEY", "").strip() or DEFAULT_GEMINI_KEYS).split(",") if k.strip()]
 _key_idx = 0
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "").strip() or "gemini-flash-lite-latest"
 PORT = int(os.getenv("PORT", 10000))
 SELF_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip()  # Render o'zi beradi
 
 if not TELEGRAM_BOT_TOKEN or not GEMINI_KEYS:
-    raise SystemExit("TELEGRAM_BOT_TOKEN va GEMINI_API_KEY environment variable lari kerak")
+    raise SystemExit("TELEGRAM_BOT_TOKEN va GEMINI_API_KEY topilmadi")
 
 TG_LIMIT = 4000  # Telegram xabari 4096 belgidan oshmasligi kerak
 RETRY_STATUSES = {429, 500, 502, 503, 504}

@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import json
 import logging
 import os
 import sys
@@ -49,6 +50,10 @@ if not TELEGRAM_BOT_TOKEN or not (OPENROUTER_API_KEY or GROQ_API_KEY or GEMINI_K
 
 TG_LIMIT = 4000  # Telegram xabari 4096 belgidan oshmasligi kerak
 RETRY_STATUSES = {429, 500, 502, 503, 504}
+
+# Admin Telegram ID lari (vergul bilan). ID ni bilish uchun botga /myid yuboring.
+DEFAULT_ADMIN_IDS = ""
+ADMIN_IDS = {int(x) for x in (os.getenv("ADMIN_IDS", "").strip() or DEFAULT_ADMIN_IDS).replace(" ", "").split(",") if x.lstrip("-").isdigit()}
 
 bot = Bot(token=TELEGRAM_BOT_TOKEN)
 dp = Dispatcher()
@@ -256,6 +261,221 @@ async def safe_delete(chat_id: int, message_id: int):
         pass
 
 
+# --- ADMIN: RUXSAT VA BLOKLASH ---
+# Ro'yxatlar admin chatida qadalgan (pin) JSON faylda saqlanadi.
+# Shuning uchun Render qayta deploy qilganda ham yo'qolmaydi.
+ACL_FILENAME = "talim_bot_users.json"
+acl = {"mode": "open", "allowed": [], "blocked": [], "users": {}}
+_acl_lock = asyncio.Lock()
+
+
+def is_admin(user_id: int) -> bool:
+    return user_id in ADMIN_IDS
+
+
+def has_access(user_id: int) -> bool:
+    if is_admin(user_id):
+        return True
+    if user_id in acl["blocked"]:
+        return False
+    if acl["mode"] == "closed":
+        return user_id in acl["allowed"]
+    return True
+
+
+async def load_acl():
+    """Bot ishga tushganda admin chatidagi qadalgan fayldan ro'yxatlarni o'qiydi."""
+    for admin_id in ADMIN_IDS:
+        try:
+            chat = await bot.get_chat(admin_id)
+            pm = chat.pinned_message
+            if pm and pm.document and pm.document.file_name == ACL_FILENAME:
+                f = await bot.get_file(pm.document.file_id)
+                data = json.loads((await bot.download_file(f.file_path)).read().decode("utf-8"))
+                acl["mode"] = data.get("mode", "open")
+                acl["allowed"] = [int(x) for x in data.get("allowed", [])]
+                acl["blocked"] = [int(x) for x in data.get("blocked", [])]
+                acl["users"] = {str(k): v for k, v in (data.get("users") or {}).items()}
+                logging.info("ACL yuklandi: %s ruxsat, %s blok", len(acl["allowed"]), len(acl["blocked"]))
+                return
+        except Exception as e:
+            logging.warning("ACL ni yuklab bo'lmadi (admin %s): %s", admin_id, e)
+
+
+async def save_acl():
+    """Ro'yxatlarni admin chatiga fayl qilib yuboradi va qadab qo'yadi."""
+    raw = json.dumps(acl, ensure_ascii=False, indent=1).encode("utf-8")
+    for admin_id in ADMIN_IDS:
+        try:
+            chat = await bot.get_chat(admin_id)
+            old = chat.pinned_message
+            msg = await bot.send_document(
+                admin_id, types.BufferedInputFile(raw, filename=ACL_FILENAME),
+                caption="🗂 Foydalanuvchilar ro'yxati (o'chirmang, bot shu fayldan o'qiydi)",
+                disable_notification=True,
+            )
+            await bot.pin_chat_message(admin_id, msg.message_id, disable_notification=True)
+            if old and old.document and old.document.file_name == ACL_FILENAME:
+                await safe_delete(admin_id, old.message_id)
+        except Exception as e:
+            logging.warning("ACL ni saqlab bo'lmadi (admin %s): %s", admin_id, e)
+
+
+def user_label(user_id: int) -> str:
+    info = acl["users"].get(str(user_id)) or {}
+    name = info.get("name") or "nomsiz"
+    username = f" @{info['username']}" if info.get("username") else ""
+    return f"{name}{username} (ID: {user_id})"
+
+
+def acl_buttons(user_id: int) -> types.InlineKeyboardMarkup:
+    return types.InlineKeyboardMarkup(inline_keyboard=[[
+        types.InlineKeyboardButton(text="✅ Ruxsat berish", callback_data=f"acl:allow:{user_id}"),
+        types.InlineKeyboardButton(text="⛔ Bloklash", callback_data=f"acl:block:{user_id}"),
+    ]])
+
+
+async def notify_admins(text: str, user_id: int):
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(admin_id, text, reply_markup=acl_buttons(user_id))
+        except Exception as e:
+            logging.warning("Adminga xabar yuborilmadi: %s", e)
+
+
+async def access_middleware(handler, event, data):
+    user = getattr(event, "from_user", None)
+    if user is None or is_admin(user.id):
+        return await handler(event, data)
+
+    new_user = str(user.id) not in acl["users"]
+    acl["users"][str(user.id)] = {"name": user.full_name, "username": user.username}
+    if new_user and ADMIN_IDS:
+        async with _acl_lock:
+            await save_acl()
+        status = "ruxsat kutmoqda" if acl["mode"] == "closed" else "botdan foydalanishni boshladi"
+        await notify_admins(f"🆕 Yangi foydalanuvchi {status}:\n{user_label(user.id)}", user.id)
+
+    # /myid hammaga ochiq (admin ID sini bilish uchun)
+    if isinstance(event, types.Message) and (event.text or "").startswith("/myid"):
+        return await handler(event, data)
+
+    if has_access(user.id):
+        return await handler(event, data)
+
+    if isinstance(event, types.CallbackQuery):
+        await event.answer("Sizga ruxsat berilmagan", show_alert=True)
+    elif user.id in acl["blocked"]:
+        await event.answer("⛔ Siz bloklangansiz. Admin bilan bog'laning.", reply_markup=types.ReplyKeyboardRemove())
+    else:
+        await event.answer("⏳ Botdan foydalanish uchun admin ruxsati kerak. So'rovingiz adminga yuborildi.",
+                           reply_markup=types.ReplyKeyboardRemove())
+    return None
+
+
+dp.message.outer_middleware(access_middleware)
+dp.callback_query.outer_middleware(access_middleware)
+
+
+def parse_target(message: types.Message):
+    """ID ni buyruqdan (/block 123) yoki javob berilgan xabardan oladi."""
+    parts = (message.text or "").split()
+    if len(parts) > 1 and parts[1].lstrip("-").isdigit():
+        return int(parts[1])
+    r = message.reply_to_message
+    if r is not None:
+        if r.forward_from:
+            return r.forward_from.id
+        for token in (r.text or "").replace(")", " ").split():
+            if token.isdigit() and len(token) >= 5:
+                return int(token)
+    return None
+
+
+async def set_access(user_id: int, allow: bool) -> str:
+    async with _acl_lock:
+        if allow:
+            if user_id in acl["blocked"]:
+                acl["blocked"].remove(user_id)
+            if user_id not in acl["allowed"]:
+                acl["allowed"].append(user_id)
+        else:
+            if user_id in acl["allowed"]:
+                acl["allowed"].remove(user_id)
+            if user_id not in acl["blocked"]:
+                acl["blocked"].append(user_id)
+        await save_acl()
+    try:
+        if allow:
+            await bot.send_message(user_id, "✅ Sizga botdan foydalanishga ruxsat berildi. /start ni bosing.")
+        else:
+            await bot.send_message(user_id, "⛔ Siz bloklandingiz.", reply_markup=types.ReplyKeyboardRemove())
+    except Exception:
+        pass  # foydalanuvchi botni to'xtatgan bo'lishi mumkin
+    return ("✅ Ruxsat berildi: " if allow else "⛔ Bloklandi: ") + user_label(user_id)
+
+
+@dp.message(Command("myid"))
+async def myid_handler(message: types.Message):
+    await message.answer(f"Sizning Telegram ID ingiz: {message.from_user.id}")
+
+
+@dp.message(Command("allow", "block"))
+async def allow_block_handler(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return await message.answer("Bu buyruq faqat admin uchun.")
+    cmd = message.text.split()[0].lstrip("/").split("@")[0]
+    target = parse_target(message)
+    if target is None:
+        return await message.answer(f"Foydalanish: /{cmd} <ID>\nYoki foydalanuvchi haqidagi xabarga javob qilib /{cmd} yozing.")
+    if is_admin(target):
+        return await message.answer("Adminni bloklab bo'lmaydi.")
+    await message.answer(await set_access(target, cmd == "allow"))
+
+
+@dp.callback_query(F.data.startswith("acl:"))
+async def acl_callback(call: types.CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return await call.answer("Faqat admin uchun", show_alert=True)
+    _, action, uid = call.data.split(":")
+    result = await set_access(int(uid), action == "allow")
+    await call.answer("Bajarildi")
+    try:
+        await call.message.edit_text(f"{call.message.text}\n\n{result}", reply_markup=acl_buttons(int(uid)))
+    except Exception:
+        pass
+
+
+@dp.message(Command("users"))
+async def users_handler(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return await message.answer("Bu buyruq faqat admin uchun.")
+    mode = "yopiq (faqat ruxsat berilganlar)" if acl["mode"] == "closed" else "ochiq (bloklanganlardan tashqari hamma)"
+    lines = [f"Rejim: {mode}", f"Jami foydalanuvchilar: {len(acl['users'])}", ""]
+    lines.append(f"✅ Ruxsat berilganlar ({len(acl['allowed'])}):")
+    lines += [f"• {user_label(u)}" for u in acl["allowed"]] or ["—"]
+    lines.append(f"\n⛔ Bloklanganlar ({len(acl['blocked'])}):")
+    lines += [f"• {user_label(u)}" for u in acl["blocked"]] or ["—"]
+    await send_long(message, "\n".join(lines))
+
+
+@dp.message(Command("mode"))
+async def mode_handler(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return await message.answer("Bu buyruq faqat admin uchun.")
+    parts = message.text.split()
+    if len(parts) < 2 or parts[1] not in ("open", "closed"):
+        return await message.answer(
+            f"Hozirgi rejim: {acl['mode']}\n"
+            "/mode open: bloklanganlardan tashqari hamma foydalana oladi\n"
+            "/mode closed: faqat /allow qilinganlar foydalana oladi"
+        )
+    async with _acl_lock:
+        acl["mode"] = parts[1]
+        await save_acl()
+    await message.answer(f"Rejim o'zgardi: {parts[1]}")
+
+
 # --- MENYU ---
 BTN_NAZORAT = "📝 Nazorat ishi"
 BTN_SLAYD = "📊 Slayd (Gamma)"
@@ -424,13 +644,38 @@ async def keep_awake():
         await asyncio.sleep(600)
 
 
+async def set_commands():
+    user_cmds = [
+        types.BotCommand(command="start", description="Asosiy menyu"),
+        types.BotCommand(command="cancel", description="Jarayonni to'xtatish"),
+        types.BotCommand(command="myid", description="Telegram ID ni ko'rish"),
+    ]
+    admin_cmds = user_cmds + [
+        types.BotCommand(command="allow", description="Ruxsat berish: /allow ID"),
+        types.BotCommand(command="block", description="Bloklash: /block ID"),
+        types.BotCommand(command="users", description="Foydalanuvchilar ro'yxati"),
+        types.BotCommand(command="mode", description="Rejim: open yoki closed"),
+    ]
+    try:
+        await bot.set_my_commands(user_cmds)
+        for admin_id in ADMIN_IDS:
+            await bot.set_my_commands(admin_cmds, scope=types.BotCommandScopeChat(chat_id=admin_id))
+    except Exception as e:
+        logging.warning("Buyruqlar menyusini o'rnatib bo'lmadi: %s", e)
+
+
 async def main():
     logging.basicConfig(level=logging.INFO, stream=sys.stdout)
-    print("🤖 Gemini Ta'lim boti ishga tushdi...", flush=True)
+    print("🤖 Ta'lim boti ishga tushdi...", flush=True)
 
     background = [asyncio.create_task(web_server()), asyncio.create_task(keep_awake())]
     try:
         await bot.delete_webhook(drop_pending_updates=True)
+        if ADMIN_IDS:
+            await load_acl()
+        else:
+            logging.warning("ADMIN_IDS berilmagan: /allow va /block ishlamaydi. ID ni /myid bilan bilib oling.")
+        await set_commands()
         await dp.start_polling(bot)
     finally:
         for t in background:

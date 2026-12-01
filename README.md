@@ -10,6 +10,7 @@ Environment variables:
 - `OPENROUTER_API_KEY` (ixtiyoriy; bo'lsa birinchi navbatda OpenRouter ishlatiladi, model `openrouter/free`)
 - `GROQ_API_KEY` (ixtiyoriy; bo'lsa Gemini o'rniga Groq ishlatiladi)
 - `GROQ_MODEL`, `GROQ_VISION_MODEL` (ixtiyoriy, vergul bilan bir nechta model)
+- `ADMIN_IDS` (admin Telegram ID lari, vergul bilan; ID ni botga /myid yuborib bilasiz)
 - `PORT` (ixtiyoriy)
 
 Kalitlarni kodga yozmang.
@@ -19,3 +20,11 @@ Kalitlarni kodga yozmang.
 pip install -r requirements.txt
 python bot.py
 ```
+
+## Admin buyruqlari
+- `/allow ID`: ruxsat berish (yoki foydalanuvchi haqidagi xabarga javob qilib `/allow`)
+- `/block ID`: bloklash
+- `/users`: ro'yxat
+- `/mode open|closed`: ochiq yoki faqat ruxsat berilganlar uchun
+Yangi foydalanuvchi kelganda adminga "✅ Ruxsat berish" va "⛔ Bloklash" tugmalari bilan xabar keladi.
+Ro'yxat admin chatida qadalgan `talim_bot_users.json` faylida saqlanadi, uni o'chirmang.

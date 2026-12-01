@@ -6,7 +6,9 @@ import sys
 
 import aiohttp
 from aiogram import Bot, Dispatcher, F, types
-from aiogram.filters import Command
+from aiogram.filters import Command, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 from aiohttp import web
 
 # --- TOKEN VA KALITLAR ---
@@ -221,9 +223,30 @@ def user_error_text(e: Exception) -> str:
     return "❌ Xatolik yuz berdi. Birozdan keyin qayta urinib ko'ring."
 
 
-async def send_long(message: types.Message, text: str):
-    for i in range(0, len(text), TG_LIMIT):
-        await message.answer(text[i:i + TG_LIMIT])
+def clean_markdown(text: str) -> str:
+    """Telegram oddiy matnda ** va ### belgilarini ko'rsatib yuboradi, ularni olib tashlaymiz."""
+    lines = []
+    for line in text.replace("**", "").replace("__", "").splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            line = stripped.lstrip("#").strip()
+        lines.append(line)
+    return "\n".join(lines).strip()
+
+
+async def send_long(message: types.Message, text: str, reply_markup=None):
+    text = clean_markdown(text) or "Javob olinmadi. Savolni qayta yuboring."
+    chunks = []
+    while len(text) > TG_LIMIT:
+        cut = text.rfind("\n", 0, TG_LIMIT)
+        if cut < TG_LIMIT // 2:
+            cut = TG_LIMIT
+        chunks.append(text[:cut])
+        text = text[cut:].lstrip("\n")
+    chunks.append(text)
+    for i, chunk in enumerate(chunks):
+        last = i == len(chunks) - 1
+        await message.answer(chunk, reply_markup=reply_markup if last else None)
 
 
 async def safe_delete(chat_id: int, message_id: int):
@@ -233,15 +256,110 @@ async def safe_delete(chat_id: int, message_id: int):
         pass
 
 
+# --- MENYU ---
+BTN_NAZORAT = "📝 Nazorat ishi"
+BTN_SLAYD = "📊 Slayd (Gamma)"
+BTN_REFERAT = "📚 Referat / Mustaqil ish"
+BTN_STOP = "🛑 To'xtatish"
+
+MAIN_MENU = types.ReplyKeyboardMarkup(
+    keyboard=[
+        [types.KeyboardButton(text=BTN_NAZORAT), types.KeyboardButton(text=BTN_SLAYD)],
+        [types.KeyboardButton(text=BTN_REFERAT), types.KeyboardButton(text=BTN_STOP)],
+    ],
+    resize_keyboard=True,
+)
+
+
+class Task(StatesGroup):
+    topic = State()
+
+
+TASKS = {
+    BTN_NAZORAT: {
+        "name": "Nazorat ishi",
+        "prompt": (
+            "Quyidagi mavzu bo'yicha nazorat ishi tayyorla: \"{topic}\".\n"
+            "Tuzilishi: 1) 10 ta test savoli (A, B, C, D variantlari bilan); "
+            "2) 3 ta ochiq savol yoki masala; 3) oxirida \"Javoblar\" bo'limida test javoblari "
+            "va ochiq savollarning qisqa, bosqichma-bosqich yechimlari."
+        ),
+    },
+    BTN_SLAYD: {
+        "name": "Slayd",
+        "prompt": (
+            "Gamma.app da taqdimot yaratish uchun quyidagi mavzu bo'yicha matn tayyorla: \"{topic}\".\n"
+            "8-10 ta slayd. Har bir slayd uchun: \"Slayd N: sarlavha\" qatori, so'ng 3-5 ta qisqa band. "
+            "Birinchi slayd titul, ikkinchisi reja, oxirgisi xulosa bo'lsin. "
+            "Slaydlarni \"---\" qatori bilan ajrat. Boshqa izoh yozma."
+        ),
+        "after": "💡 Bu matnni nusxalab gamma.app saytida «Paste in text» bo'limiga qo'ying, taqdimot o'zi tayyor bo'ladi.",
+    },
+    BTN_REFERAT: {
+        "name": "Referat",
+        "prompt": (
+            "Quyidagi mavzu bo'yicha referat (mustaqil ish) yoz: \"{topic}\".\n"
+            "Tuzilishi: Reja, Kirish, 3-4 ta asosiy bo'lim (har biri bir necha to'liq abzats), "
+            "Xulosa, Foydalanilgan adabiyotlar (faqat mavjudligi aniq ma'lum manbalar). "
+            "Ilmiy uslubda, taxminan 1500-2000 so'z."
+        ),
+    },
+}
+
+
 @dp.message(Command("start"))
-async def start_handler(message: types.Message):
+async def start_handler(message: types.Message, state: FSMContext):
+    await state.clear()
     await message.answer(
         "Assalomu alaykum! 📚\n\n"
-        "Men sizning sun'iy intellekt asosidagi shaxsiy ta'lim yordamchingizman. Menga quyidagilarni yuborishingiz mumkin:\n"
-        "• Matn ko'rinishidagi savollar va masalalar\n"
-        "• Uy vazifasi tushirilgan rasmlar (kitob yoki daftar fotosi)\n\n"
-        "Qani, qanday savolingiz bor?"
+        "Men sizning sun'iy intellekt asosidagi ta'lim yordamchingizman.\n"
+        "• Pastdagi tugmalardan birini tanlang: nazorat ishi, slayd yoki referat tayyorlab beraman.\n"
+        "• Yoki istalgan savolingizni yozing yoki uy vazifasi rasmini yuboring.",
+        reply_markup=MAIN_MENU,
     )
+
+
+@dp.message(F.text == BTN_STOP)
+@dp.message(Command("cancel"))
+async def stop_handler(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer("🛑 To'xtatildi. Kerakli bo'limni tanlang yoki savolingizni yozing.", reply_markup=MAIN_MENU)
+
+
+@dp.message(F.text.in_(set(TASKS)))
+async def task_menu(message: types.Message, state: FSMContext):
+    await state.set_state(Task.topic)
+    await state.update_data(task=message.text)
+    await message.answer(
+        f"{TASKS[message.text]['name']}: qaysi mavzuda tayyorlamoqchisiz?\n"
+        "Mavzuni yozib yuboring. Bekor qilish uchun «🛑 To'xtatish» ni bosing.",
+        reply_markup=MAIN_MENU,
+    )
+
+
+@dp.message(StateFilter(Task.topic), F.text, ~F.text.startswith("/"))
+async def task_topic(message: types.Message, state: FSMContext):
+    topic = message.text.strip()
+    if len(topic) < 3:
+        return await message.answer("Mavzuni to'liqroq yozing (kamida 3 ta belgi).")
+    data = await state.get_data()
+    task = TASKS.get(data.get("task"))
+    await state.clear()
+    if not task:
+        return await message.answer("Bo'limni qaytadan tanlang.", reply_markup=MAIN_MENU)
+
+    processing_msg = await message.answer(f"⏳ «{topic[:100]}» mavzusida {task['name'].lower()} tayyorlanmoqda, 1-2 daqiqa kuting...")
+    try:
+        answer_text = await call_ai(task["prompt"].format(topic=topic[:300]))
+        await safe_delete(message.chat.id, processing_msg.message_id)
+        await send_long(message, answer_text)
+        if task.get("after"):
+            await message.answer(task["after"])
+        await message.answer("✅ Tayyor. Yana nima kerak?", reply_markup=MAIN_MENU)
+    except Exception as e:
+        logging.exception("%s tayyorlashda xatolik", task["name"])
+        await safe_delete(message.chat.id, processing_msg.message_id)
+        await message.answer(user_error_text(e), reply_markup=MAIN_MENU)
 
 
 @dp.message(F.text, ~F.text.startswith("/"))
@@ -250,15 +368,16 @@ async def handle_text_message(message: types.Message):
     try:
         answer_text = await call_ai(message.text)
         await safe_delete(message.chat.id, processing_msg.message_id)
-        await send_long(message, answer_text)
+        await send_long(message, answer_text, reply_markup=MAIN_MENU)
     except Exception as e:
         logging.exception("Matnli so'rovda xatolik")
         await safe_delete(message.chat.id, processing_msg.message_id)
-        await message.answer(user_error_text(e))
+        await message.answer(user_error_text(e), reply_markup=MAIN_MENU)
 
 
 @dp.message(F.photo)
-async def handle_photo_message(message: types.Message):
+async def handle_photo_message(message: types.Message, state: FSMContext):
+    await state.clear()
     processing_msg = await message.answer("🖼 Rasm tahlil qilinmoqda, biroz kuting...")
     try:
         file_info = await bot.get_file(message.photo[-1].file_id)
@@ -266,16 +385,16 @@ async def handle_photo_message(message: types.Message):
         caption_text = message.caption or "Ushbu rasmdagi masala yoki topshiriqni batafsil yechib tushuntirib bering."
         answer_text = await call_ai(caption_text, image_bytes=photo_bytes.read())
         await safe_delete(message.chat.id, processing_msg.message_id)
-        await send_long(message, answer_text)
+        await send_long(message, answer_text, reply_markup=MAIN_MENU)
     except Exception as e:
         logging.exception("Rasmli so'rovda xatolik")
         await safe_delete(message.chat.id, processing_msg.message_id)
-        await message.answer(user_error_text(e))
+        await message.answer(user_error_text(e), reply_markup=MAIN_MENU)
 
 
 @dp.message()
 async def handle_other(message: types.Message):
-    await message.answer("Menga matnli savol yoki rasm yuboring 🙂")
+    await message.answer("Menga matnli savol yoki rasm yuboring, yoki pastdagi tugmalardan birini tanlang 🙂", reply_markup=MAIN_MENU)
 
 
 async def handle_ping(request):

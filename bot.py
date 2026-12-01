@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import html
 import json
 import logging
 import os
@@ -291,50 +292,110 @@ def has_access(user_id: int) -> bool:
     return True
 
 
+DATA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "users.json")
+_backup_msg = {}  # admin_id -> zaxira fayl turgan xabar ID si
+_backup_task = None
+_backup_dirty = False
+
+
+def _apply_acl(data: dict) -> bool:
+    """Saqlangan ma'lumotni xotiraga yuklaydi. Eski ochiq rejimdan o'tgan bo'lsa True qaytaradi."""
+    acl["allowed"] = [int(x) for x in data.get("allowed", [])]
+    acl["blocked"] = [int(x) for x in data.get("blocked", [])]
+    acl["users"] = {str(k): v for k, v in (data.get("users") or {}).items()}
+    if data.get("mode_explicit"):
+        acl["mode"], acl["mode_explicit"] = data.get("mode", "closed"), True
+        return False
+    if data.get("mode", "open") == "open":
+        # Eski "ochiq" rejimdan o'tish: botdan oldin foydalanganlar ruxsatini saqlab qoladi
+        for uid in acl["users"]:
+            if int(uid) not in acl["blocked"] and int(uid) not in acl["allowed"]:
+                acl["allowed"].append(int(uid))
+        acl["mode"] = "closed"
+        return True
+    acl["mode"] = "closed"
+    return False
+
+
 async def load_acl():
-    """Bot ishga tushganda admin chatidagi qadalgan fayldan ro'yxatlarni o'qiydi."""
-    for admin_id in ADMIN_IDS:
+    """Ro'yxatni avval bot ichidagi fayldan, bo'lmasa admin chatidagi zaxiradan o'qiydi."""
+    for admin_id in ADMIN_IDS:  # zaxira xabarni eslab qolamiz (keyin jimgina yangilash uchun)
         try:
-            chat = await bot.get_chat(admin_id)
-            pm = chat.pinned_message
+            pm = (await bot.get_chat(admin_id)).pinned_message
             if pm and pm.document and pm.document.file_name == ACL_FILENAME:
-                f = await bot.get_file(pm.document.file_id)
-                data = json.loads((await bot.download_file(f.file_path)).read().decode("utf-8"))
-                acl["allowed"] = [int(x) for x in data.get("allowed", [])]
-                acl["blocked"] = [int(x) for x in data.get("blocked", [])]
-                acl["users"] = {str(k): v for k, v in (data.get("users") or {}).items()}
-                if data.get("mode_explicit"):
-                    acl["mode"], acl["mode_explicit"] = data.get("mode", "closed"), True
-                elif data.get("mode", "open") == "open":
-                    # Eski "ochiq" rejimdan o'tish: botdan oldin foydalanganlar ruxsatini saqlab qoladi
-                    for uid in acl["users"]:
-                        if int(uid) not in acl["blocked"] and int(uid) not in acl["allowed"]:
-                            acl["allowed"].append(int(uid))
-                    acl["mode"] = "closed"
-                    await save_acl()
-                logging.info("ACL yuklandi: %s ruxsat, %s blok", len(acl["allowed"]), len(acl["blocked"]))
-                return
+                _backup_msg[admin_id] = pm.message_id
         except Exception as e:
-            logging.warning("ACL ni yuklab bo'lmadi (admin %s): %s", admin_id, e)
+            logging.warning("Admin chatini o'qib bo'lmadi (%s): %s", admin_id, e)
+
+    if os.path.exists(DATA_FILE):
+        try:
+            with open(DATA_FILE, encoding="utf-8") as f:
+                migrated = _apply_acl(json.load(f))
+            logging.info("Ro'yxat fayldan yuklandi: %s ruxsat, %s blok", len(acl["allowed"]), len(acl["blocked"]))
+            if migrated:
+                await save_acl()
+            return
+        except Exception as e:
+            logging.warning("users.json ni o'qib bo'lmadi: %s", e)
+
+    for admin_id, msg_id in _backup_msg.items():
+        try:
+            pm = (await bot.get_chat(admin_id)).pinned_message
+            f = await bot.get_file(pm.document.file_id)
+            data = json.loads((await bot.download_file(f.file_path)).read().decode("utf-8"))
+            migrated = _apply_acl(data)
+            _write_local()
+            logging.info("Ro'yxat zaxiradan tiklandi: %s ruxsat, %s blok", len(acl["allowed"]), len(acl["blocked"]))
+            if migrated:
+                await save_acl()
+            return
+        except Exception as e:
+            logging.warning("Zaxiradan tiklab bo'lmadi (admin %s): %s", admin_id, e)
+
+
+def _write_local():
+    os.makedirs(os.path.dirname(DATA_FILE), exist_ok=True)
+    tmp = DATA_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(acl, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, DATA_FILE)
+
+
+async def _update_backup():
+    """Admin chatidagi bitta zaxira faylni jimgina almashtiradi. Yangi xabar yuborilmaydi."""
+    global _backup_dirty
+    while _backup_dirty:
+        await asyncio.sleep(5)  # ketma-ket o'zgarishlarni bitta yangilanishga jamlaymiz
+        _backup_dirty = False
+        await _push_backup()
+
+
+async def _push_backup():
+    raw = json.dumps(acl, ensure_ascii=False, indent=1).encode("utf-8")
+    for admin_id, msg_id in list(_backup_msg.items()):
+        try:
+            await bot.edit_message_media(
+                media=types.InputMediaDocument(
+                    media=types.BufferedInputFile(raw, filename=ACL_FILENAME),
+                    caption="🗂 Zaxira nusxa (bot o'zi yangilab turadi, o'chirmang)",
+                ),
+                chat_id=admin_id, message_id=msg_id,
+            )
+        except Exception as e:
+            if "not modified" not in str(e).lower():
+                logging.warning("Zaxirani yangilab bo'lmadi (admin %s): %s", admin_id, e)
 
 
 async def save_acl():
-    """Ro'yxatlarni admin chatiga fayl qilib yuboradi va qadab qo'yadi."""
-    raw = json.dumps(acl, ensure_ascii=False, indent=1).encode("utf-8")
-    for admin_id in ADMIN_IDS:
-        try:
-            chat = await bot.get_chat(admin_id)
-            old = chat.pinned_message
-            msg = await bot.send_document(
-                admin_id, types.BufferedInputFile(raw, filename=ACL_FILENAME),
-                caption="🗂 Foydalanuvchilar ro'yxati (o'chirmang, bot shu fayldan o'qiydi)",
-                disable_notification=True,
-            )
-            await bot.pin_chat_message(admin_id, msg.message_id, disable_notification=True)
-            if old and old.document and old.document.file_name == ACL_FILENAME:
-                await safe_delete(admin_id, old.message_id)
-        except Exception as e:
-            logging.warning("ACL ni saqlab bo'lmadi (admin %s): %s", admin_id, e)
+    """Ro'yxatni bot ichida (data/users.json) saqlaydi va zaxirani jimgina yangilaydi."""
+    global _backup_task, _backup_dirty
+    try:
+        _write_local()
+    except Exception as e:
+        logging.warning("users.json ga yozib bo'lmadi: %s", e)
+    _backup_dirty = True
+    if _backup_msg and (_backup_task is None or _backup_task.done()):
+        _backup_task = asyncio.create_task(_update_backup())
 
 
 def user_label(user_id: int) -> str:
@@ -505,16 +566,25 @@ async def mode_handler(message: types.Message):
 
 # --- MENYU ---
 BTN_NAZORAT = "📝 Nazorat ishi"
-BTN_SLAYD = "📊 Slayd (Gamma)"
-BTN_REFERAT = "📚 Referat / Mustaqil ish"
-BTN_STOP = "🛑 To'xtatish"
+BTN_SLAYD = "🎞 Slayd"
+BTN_REFERAT = "📚 Referat"
+BTN_STOP = "✖️ Bekor qilish"
+# Eski tugma nomlari (Telegram ularni foydalanuvchida bir muddat saqlab turadi)
+BTN_ALIASES = {
+    "📊 Slayd (Gamma)": BTN_SLAYD,
+    "📚 Referat / Mustaqil ish": BTN_REFERAT,
+    "🛑 To'xtatish": BTN_STOP,
+}
 
 MAIN_MENU = types.ReplyKeyboardMarkup(
     keyboard=[
-        [types.KeyboardButton(text=BTN_NAZORAT), types.KeyboardButton(text=BTN_SLAYD)],
-        [types.KeyboardButton(text=BTN_REFERAT), types.KeyboardButton(text=BTN_STOP)],
+        [types.KeyboardButton(text=BTN_NAZORAT)],
+        [types.KeyboardButton(text=BTN_SLAYD), types.KeyboardButton(text=BTN_REFERAT)],
+        [types.KeyboardButton(text=BTN_STOP)],
     ],
     resize_keyboard=True,
+    is_persistent=True,
+    input_field_placeholder="Bo'limni tanlang 👇",
 )
 
 
@@ -532,6 +602,9 @@ FORMAT_RULES = (
 TASKS = {
     BTN_NAZORAT: {
         "name": "Nazorat ishi",
+        "icon": "📝",
+        "about": "10 ta test, 3 ta ochiq savol va javoblar bilan",
+        "example": "Kvadrat tenglamalar",
         "max_tokens": 6000,
         "prompt": (
             "Quyidagi mavzu bo'yicha nazorat ishi tayyorla: \"{topic}\".\n"
@@ -542,6 +615,9 @@ TASKS = {
     },
     BTN_SLAYD: {
         "name": "Slayd",
+        "icon": "🎞",
+        "about": "8-10 ta slayd, har biri alohida sahifada",
+        "example": "Quyosh sistemasi sayyoralari",
         "slides": True,
         "max_tokens": 4000,
         "prompt": (
@@ -552,6 +628,9 @@ TASKS = {
     },
     BTN_REFERAT: {
         "name": "Referat",
+        "icon": "📚",
+        "about": "Reja, kirish, asosiy qism, xulosa va adabiyotlar",
+        "example": "Amir Temur davlati",
         "max_tokens": 8000,
         "prompt": (
             "Quyidagi mavzu bo'yicha referat (mustaqil ish) yoz: \"{topic}\".\n"
@@ -562,65 +641,88 @@ TASKS = {
     },
 }
 
-MENU_HINT = "Iltimos, pastdagi tugmalardan birini tanlang 👇"
+MENU_HINT = "Pastdagi menyudan bo'limni tanlang 👇"
+E = html.escape
 
 
 @dp.message(Command("start"))
 async def start_handler(message: types.Message, state: FSMContext):
     await state.clear()
+    name = E(message.from_user.first_name or "")
     await message.answer(
-        "Assalomu alaykum! 📚\n\n"
-        "Men nazorat ishi, slayd va referat tayyorlab beraman.\n"
-        "1) Pastdagi tugmalardan birini tanlang\n2) Mavzuni yozing\n3) Ko'rinishni tanlang: PDF, rasm yoki matn",
+        f"👋 <b>Assalomu alaykum{', ' + name if name else ''}!</b>\n\n"
+        "Men o'quv ishlaringizni tez va chiroyli tayyorlab beraman:\n\n"
+        "📝 <b>Nazorat ishi</b>: test, savollar va javoblar\n"
+        "🎞 <b>Slayd</b>: taqdimot uchun slaydlar\n"
+        "📚 <b>Referat</b>: mustaqil ish to'liq matni\n\n"
+        "<b>Qanday ishlaydi?</b>\n"
+        "<code>1</code> Bo'limni tanlang\n"
+        "<code>2</code> Mavzuni yozing\n"
+        "<code>3</code> Ko'rinishni tanlang: PDF, rasm yoki matn\n\n"
+        "<i>Boshlash uchun pastdagi tugmani bosing</i> 👇",
+        parse_mode="HTML",
         reply_markup=MAIN_MENU,
     )
 
 
-@dp.message(F.text == BTN_STOP)
+@dp.message(F.text.in_({BTN_STOP} | {k for k, v in BTN_ALIASES.items() if v == BTN_STOP}))
 @dp.message(Command("cancel"))
 async def stop_handler(message: types.Message, state: FSMContext):
     await state.clear()
-    await message.answer("🛑 To'xtatildi. " + MENU_HINT, reply_markup=MAIN_MENU)
+    await message.answer("✖️ Bekor qilindi.\n" + MENU_HINT, reply_markup=MAIN_MENU)
 
 
-@dp.message(F.text.in_(set(TASKS)))
+@dp.message(F.text.in_(set(TASKS) | {k for k, v in BTN_ALIASES.items() if v in TASKS}))
 async def task_menu(message: types.Message, state: FSMContext):
+    key = BTN_ALIASES.get(message.text, message.text)
+    task = TASKS[key]
     await state.set_state(Task.topic)
-    await state.update_data(task=message.text)
+    await state.update_data(task=key)
     await message.answer(
-        f"{TASKS[message.text]['name']}: qaysi mavzuda tayyorlamoqchisiz?\n"
-        "Mavzuni yozib yuboring. Bekor qilish uchun «🛑 To'xtatish» ni bosing.",
+        f"{task['icon']} <b>{task['name']}</b>\n"
+        f"<i>{task['about']}</i>\n\n"
+        "✍️ <b>Qaysi mavzuda tayyorlamoqchisiz?</b>\n"
+        f"Mavzuni yozib yuboring. Masalan: <code>{task['example']}</code>",
+        parse_mode="HTML",
         reply_markup=MAIN_MENU,
     )
 
 
 _busy = set()  # bir foydalanuvchi bir vaqtda faqat bitta hujjat buyurtma qila oladi
 
-FORMATS = {"pdf": "📄 PDF", "img": "🖼 Rasm", "txt": "📝 Matn"}
-FORMAT_KB = types.InlineKeyboardMarkup(inline_keyboard=[[
-    types.InlineKeyboardButton(text=label, callback_data=f"fmt:{key}") for key, label in FORMATS.items()
-]])
+FORMATS = {"pdf": "📄 PDF", "img": "🖼 Rasm", "txt": "💬 Matn"}
+FORMAT_KB = types.InlineKeyboardMarkup(inline_keyboard=[
+    [types.InlineKeyboardButton(text=label, callback_data=f"fmt:{key}") for key, label in FORMATS.items()],
+    [types.InlineKeyboardButton(text="✖️ Bekor qilish", callback_data="fmt:cancel")],
+])
 
 
 @dp.message(StateFilter(Task.topic), F.text, ~F.text.startswith("/"))
 async def task_topic(message: types.Message, state: FSMContext):
     topic = " ".join(message.text.split())
     if len(topic) < 3:
-        return await message.answer("Mavzuni to'liqroq yozing (kamida 3 ta belgi).")
+        return await message.answer("⚠️ Mavzuni to'liqroq yozing (kamida 3 ta belgi).")
     if len(topic) > 200:
-        return await message.answer("Mavzu juda uzun. 200 belgigacha qisqaroq yozing.")
+        return await message.answer("⚠️ Mavzu juda uzun. 200 belgigacha qisqaroq yozing.")
     data = await state.get_data()
-    if data.get("task") not in TASKS:
+    task = TASKS.get(data.get("task"))
+    if not task:
         await state.clear()
         return await message.answer(MENU_HINT, reply_markup=MAIN_MENU)
     await state.update_data(topic=topic)
     await state.set_state(Task.fmt)
-    await message.answer(f"Mavzu: «{topic}»\nQaysi ko'rinishda olmoqchisiz?", reply_markup=FORMAT_KB)
+    await message.answer(
+        f"{task['icon']} <b>{task['name']}</b>\n"
+        f"📌 Mavzu: <b>{E(topic)}</b>\n\n"
+        "Qaysi ko'rinishda olmoqchisiz?",
+        parse_mode="HTML",
+        reply_markup=FORMAT_KB,
+    )
 
 
 @dp.message(StateFilter(Task.fmt))
 async def task_fmt_reminder(message: types.Message):
-    await message.answer("Yuqoridagi tugmalardan ko'rinishni tanlang 👆", reply_markup=FORMAT_KB)
+    await message.answer("👆 Yuqoridagi tugmalardan ko'rinishni tanlang", reply_markup=FORMAT_KB)
 
 
 def render_images(pdf_bytes: bytes) -> list:
@@ -649,6 +751,27 @@ async def send_images(message: types.Message, images: list, caption: str):
             await message.answer_media_group(media)
 
 
+def _progress(task: dict, topic: str, fmt: str, step: int) -> str:
+    steps = ["✍️ Matn yozilmoqda", "🎨 Fayl bezatilmoqda", "📤 Yuborilmoqda"]
+    if fmt == "txt":
+        steps = ["✍️ Matn yozilmoqda", "📤 Yuborilmoqda"]
+    lines = []
+    for i, name in enumerate(steps):
+        mark = "✅" if i < step else ("⏳" if i == step else "▫️")
+        lines.append(f"{mark} {name}")
+    return (
+        f"{task['icon']} <b>{task['name']}</b> · {FORMATS[fmt]}\n"
+        f"📌 <b>{E(topic)}</b>\n\n" + "\n".join(lines) + "\n\n<i>Odatda 1-3 daqiqa vaqt oladi</i>"
+    )
+
+
+async def _edit(msg, text: str):
+    try:
+        await msg.edit_text(text, parse_mode="HTML")
+    except Exception:
+        pass
+
+
 @dp.callback_query(StateFilter(Task.fmt), F.data.startswith("fmt:"))
 async def task_format(call: types.CallbackQuery, state: FSMContext):
     fmt = call.data.split(":", 1)[1]
@@ -657,54 +780,63 @@ async def task_format(call: types.CallbackQuery, state: FSMContext):
     await state.clear()
     await call.answer()
     message = call.message
+    try:
+        await message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    if fmt == "cancel":
+        return await message.answer("✖️ Bekor qilindi.\n" + MENU_HINT, reply_markup=MAIN_MENU)
     if fmt not in FORMATS or not task or not topic:
         return await message.answer(MENU_HINT, reply_markup=MAIN_MENU)
     uid = call.from_user.id
     if uid in _busy:
         return await message.answer("⏳ Oldingi buyurtmangiz hali tayyorlanmoqda, biroz kuting.")
 
-    try:
-        await message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
     _busy.add(uid)
-    processing_msg = await message.answer(
-        f"⏳ «{topic}» mavzusida {task['name'].lower()} ({FORMATS[fmt]}) tayyorlanmoqda. Bu 1-3 daqiqa vaqt oladi..."
+    progress = await message.answer(_progress(task, topic, fmt, 0), parse_mode="HTML")
+    caption = (
+        f"{task['icon']} <b>{task['name']}</b> tayyor!\n"
+        f"📌 <b>{E(topic)}</b>\n\n"
+        "<i>Topshirishdan oldin o'qib chiqing va faktlarni tekshiring.</i>"
     )
-    caption = f"✅ {task['name']}: «{topic}»"
     try:
-        await bot.send_chat_action(message.chat.id, "typing" if fmt == "txt" else "upload_document")
+        await bot.send_chat_action(message.chat.id, "typing")
         text = await call_ai(task["prompt"].format(topic=topic) + FORMAT_RULES, max_tokens=task["max_tokens"])
         if len(text.strip()) < 200:
             raise RuntimeError(f"AI juda qisqa javob qaytardi: {text[:200]!r}")
 
         if fmt == "txt":
-            await safe_delete(message.chat.id, processing_msg.message_id)
-            await message.answer(caption)
-            await send_long(message, text, reply_markup=MAIN_MENU)
+            await _edit(progress, _progress(task, topic, fmt, 1))
+            await send_long(message, text)
+            await safe_delete(message.chat.id, progress.message_id)
+            await message.answer(caption, parse_mode="HTML", reply_markup=MAIN_MENU)
             return
 
+        await _edit(progress, _progress(task, topic, fmt, 1))
         pdf_bytes = await asyncio.to_thread(pdf_maker.build_pdf, task["name"], topic, text, task.get("slides", False))
         if fmt == "img":
             try:
                 images = await asyncio.to_thread(render_images, pdf_bytes)
-                await safe_delete(message.chat.id, processing_msg.message_id)
-                await send_images(message, images, caption)
-                await message.answer("Yana nima kerak?", reply_markup=MAIN_MENU)
+                await _edit(progress, _progress(task, topic, fmt, 2))
+                await bot.send_chat_action(message.chat.id, "upload_photo")
+                await send_images(message, images, None)
+                await safe_delete(message.chat.id, progress.message_id)
+                await message.answer(caption, parse_mode="HTML", reply_markup=MAIN_MENU)
                 return
             except Exception:
                 logging.exception("Rasmga aylantirishda xatolik, PDF yuboriladi")
-                caption += "\n(Rasm tayyorlab bo'lmadi, PDF ko'rinishida yuborildi)"
+                caption += "\n\n⚠️ Rasm tayyorlab bo'lmadi, PDF ko'rinishida yuborildi."
 
-        await safe_delete(message.chat.id, processing_msg.message_id)
+        await _edit(progress, _progress(task, topic, fmt, 2))
+        await bot.send_chat_action(message.chat.id, "upload_document")
         await message.answer_document(
             types.BufferedInputFile(pdf_bytes, filename=pdf_maker.safe_filename(topic, task["name"])),
-            caption=caption + "\nTopshirishdan oldin o'qib chiqing va faktlarni tekshiring.",
-            reply_markup=MAIN_MENU,
+            caption=caption, parse_mode="HTML", reply_markup=MAIN_MENU,
         )
+        await safe_delete(message.chat.id, progress.message_id)
     except Exception as e:
         logging.exception("%s tayyorlashda xatolik", task["name"])
-        await safe_delete(message.chat.id, processing_msg.message_id)
+        await safe_delete(message.chat.id, progress.message_id)
         await message.answer(user_error_text(e), reply_markup=MAIN_MENU)
     finally:
         _busy.discard(uid)

@@ -31,4 +31,4 @@ python bot.py
 - `/users`: ro'yxat
 - `/mode open|closed`: ochiq yoki faqat ruxsat berilganlar uchun (standart: closed, yangi foydalanuvchi admin ruxsatini kutadi)
 Yangi foydalanuvchi kelganda adminga "✅ Ruxsat berish" va "⛔ Bloklash" tugmalari bilan xabar keladi.
-Ro'yxat admin chatida qadalgan `talim_bot_users.json` faylida saqlanadi, uni o'chirmang.
+Ro'yxat bot ichida (`data/users.json`) saqlanadi. Admin chatidagi bitta qadalgan zaxira fayl jimgina yangilanadi (yangi xabar yuborilmaydi); Render qayta ishga tushganda ro'yxat shundan tiklanadi.

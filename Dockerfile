@@ -8,6 +8,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
-COPY bot.py .
+COPY bot.py pdf_maker.py ./
+COPY fonts ./fonts
 
 CMD ["python", "bot.py"]

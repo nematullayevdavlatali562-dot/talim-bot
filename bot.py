@@ -868,18 +868,21 @@ async def web_server():
 
 
 async def keep_awake():
-    """Render bepul tarifi 15 daqiqa so'rovsiz uxlab qolmasligi uchun o'ziga so'rov yuboradi."""
+    """Render bepul tarifi 15 daqiqa kirish so'rovisiz uxlab qolmasligi uchun har 4 daqiqada o'ziga so'rov yuboradi."""
     if not SELF_URL:
+        logging.warning("RENDER_EXTERNAL_URL yo'q: o'ziga ping o'chirilgan")
         return
-    await asyncio.sleep(60)
+    logging.info("keep_awake yoqildi: %s", SELF_URL)
+    await asyncio.sleep(30)
     while True:
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as s:
-                async with s.get(SELF_URL):
-                    pass
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as s:
+                async with s.get(SELF_URL) as r:
+                    if r.status != 200:
+                        logging.warning("keep_awake: status %s", r.status)
         except Exception as e:
             logging.warning("keep_awake xatosi: %s", e)
-        await asyncio.sleep(600)
+        await asyncio.sleep(240)
 
 
 async def set_commands():

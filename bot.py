@@ -63,9 +63,10 @@ bot = Bot(token=TELEGRAM_BOT_TOKEN)
 dp = Dispatcher()
 
 SYSTEM_INSTRUCTION = (
-    "Siz maktab o'quvchilari va talabalarga ta'lim jarayonida, uy vazifalarini bajarishda, "
-    "formula va qonuniyatlarni tushuntirishda yordam beruvchi aqlli sun'iy intellekt ustozisiz. "
-    "Javoblaringizni doimo tushunarli, bosqichma-bosqich va o'zbek tilida bering."
+    "Siz tajribali o'qituvchi va o'quv materiallari tayyorlovchi mutaxassissiz. "
+    "Faqat so'ralgan hujjat matnini yozing. O'zingizni tanishtirmang, sun'iy intellekt, model yoki yordamchi "
+    "ekaningizni hech qachon aytmang. Kirish so'zlari, izohlar va oxirida taklif yoki savol yozmang. "
+    "Matn o'zbek tilida, tushunarli va to'g'ri bo'lsin."
 )
 
 
@@ -651,7 +652,7 @@ async def start_handler(message: types.Message, state: FSMContext):
     name = E(message.from_user.first_name or "")
     await message.answer(
         f"👋 <b>Assalomu alaykum{', ' + name if name else ''}!</b>\n\n"
-        "Men o'quv ishlaringizni tez va chiroyli tayyorlab beraman:\n\n"
+        "Sizga quyidagi turdagi vazifalarda yordam bera olaman:\n\n"
         "📝 <b>Nazorat ishi</b>: test, savollar va javoblar\n"
         "🎞 <b>Slayd</b>: taqdimot uchun slaydlar\n"
         "📚 <b>Referat</b>: mustaqil ish to'liq matni\n\n"

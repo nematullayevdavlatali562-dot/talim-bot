@@ -29,6 +29,6 @@ python bot.py
 - `/allow ID`: ruxsat berish (yoki foydalanuvchi haqidagi xabarga javob qilib `/allow`)
 - `/block ID`: bloklash
 - `/users`: ro'yxat
-- `/mode open|closed`: ochiq yoki faqat ruxsat berilganlar uchun
+- `/mode open|closed`: ochiq yoki faqat ruxsat berilganlar uchun (standart: closed, yangi foydalanuvchi admin ruxsatini kutadi)
 Yangi foydalanuvchi kelganda adminga "✅ Ruxsat berish" va "⛔ Bloklash" tugmalari bilan xabar keladi.
 Ro'yxat admin chatida qadalgan `talim_bot_users.json` faylida saqlanadi, uni o'chirmang.

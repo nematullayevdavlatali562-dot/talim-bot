@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import sys
+import time
 
 import aiohttp
 from aiogram import Bot, Dispatcher, F, types
@@ -269,7 +270,10 @@ async def safe_delete(chat_id: int, message_id: int):
 # Ro'yxatlar admin chatida qadalgan (pin) JSON faylda saqlanadi.
 # Shuning uchun Render qayta deploy qilganda ham yo'qolmaydi.
 ACL_FILENAME = "talim_bot_users.json"
-acl = {"mode": "open", "allowed": [], "blocked": [], "users": {}}
+# Standart rejim: yopiq. Yangi foydalanuvchi faqat admin ruxsatidan keyin foydalana oladi.
+acl = {"mode": "closed", "mode_explicit": False, "allowed": [], "blocked": [], "users": {}}
+_last_request = {}  # foydalanuvchi -> adminga oxirgi so'rov vaqti
+REQUEST_COOLDOWN = 6 * 3600
 _acl_lock = asyncio.Lock()
 
 
@@ -296,10 +300,18 @@ async def load_acl():
             if pm and pm.document and pm.document.file_name == ACL_FILENAME:
                 f = await bot.get_file(pm.document.file_id)
                 data = json.loads((await bot.download_file(f.file_path)).read().decode("utf-8"))
-                acl["mode"] = data.get("mode", "open")
                 acl["allowed"] = [int(x) for x in data.get("allowed", [])]
                 acl["blocked"] = [int(x) for x in data.get("blocked", [])]
                 acl["users"] = {str(k): v for k, v in (data.get("users") or {}).items()}
+                if data.get("mode_explicit"):
+                    acl["mode"], acl["mode_explicit"] = data.get("mode", "closed"), True
+                elif data.get("mode", "open") == "open":
+                    # Eski "ochiq" rejimdan o'tish: botdan oldin foydalanganlar ruxsatini saqlab qoladi
+                    for uid in acl["users"]:
+                        if int(uid) not in acl["blocked"] and int(uid) not in acl["allowed"]:
+                            acl["allowed"].append(int(uid))
+                    acl["mode"] = "closed"
+                    await save_acl()
                 logging.info("ACL yuklandi: %s ruxsat, %s blok", len(acl["allowed"]), len(acl["blocked"]))
                 return
         except Exception as e:
@@ -357,8 +369,11 @@ async def access_middleware(handler, event, data):
     if new_user and ADMIN_IDS:
         async with _acl_lock:
             await save_acl()
-        status = "ruxsat kutmoqda" if acl["mode"] == "closed" else "botdan foydalanishni boshladi"
-        await notify_admins(f"🆕 Yangi foydalanuvchi {status}:\n{user_label(user.id)}", user.id)
+        if acl["mode"] == "closed" and not has_access(user.id):
+            _last_request[user.id] = time.monotonic()
+            await notify_admins(f"🆕 Yangi foydalanuvchi ruxsat so'ramoqda:\n{user_label(user.id)}", user.id)
+        else:
+            await notify_admins(f"🆕 Yangi foydalanuvchi botdan foydalanishni boshladi:\n{user_label(user.id)}", user.id)
 
     # /myid hammaga ochiq (admin ID sini bilish uchun)
     if isinstance(event, types.Message) and (event.text or "").startswith("/myid"):
@@ -372,8 +387,15 @@ async def access_middleware(handler, event, data):
     elif user.id in acl["blocked"]:
         await event.answer("⛔ Siz bloklangansiz. Admin bilan bog'laning.", reply_markup=types.ReplyKeyboardRemove())
     else:
-        await event.answer("⏳ Botdan foydalanish uchun admin ruxsati kerak. So'rovingiz adminga yuborildi.",
-                           reply_markup=types.ReplyKeyboardRemove())
+        now = time.monotonic()
+        if not new_user and ADMIN_IDS and now - _last_request.get(user.id, -REQUEST_COOLDOWN) >= REQUEST_COOLDOWN:
+            _last_request[user.id] = now
+            await notify_admins(f"🔔 Foydalanuvchi hali ham ruxsat kutmoqda:\n{user_label(user.id)}", user.id)
+        await event.answer(
+            "⏳ Botdan foydalanish uchun admin ruxsati kerak.\n"
+            "So'rovingiz adminga yuborildi. Ruxsat berilgach, sizga shu yerda xabar keladi.",
+            reply_markup=types.ReplyKeyboardRemove(),
+        )
     return None
 
 
@@ -411,7 +433,8 @@ async def set_access(user_id: int, allow: bool) -> str:
         await save_acl()
     try:
         if allow:
-            await bot.send_message(user_id, "✅ Sizga botdan foydalanishga ruxsat berildi. /start ni bosing.")
+            await bot.send_message(user_id, "✅ Sizga botdan foydalanishga ruxsat berildi! Pastdagi tugmalardan birini tanlang 👇",
+                                   reply_markup=MAIN_MENU)
         else:
             await bot.send_message(user_id, "⛔ Siz bloklandingiz.", reply_markup=types.ReplyKeyboardRemove())
     except Exception:
@@ -475,7 +498,7 @@ async def mode_handler(message: types.Message):
             "/mode closed: faqat /allow qilinganlar foydalana oladi"
         )
     async with _acl_lock:
-        acl["mode"] = parts[1]
+        acl["mode"], acl["mode_explicit"] = parts[1], True
         await save_acl()
     await message.answer(f"Rejim o'zgardi: {parts[1]}")
 

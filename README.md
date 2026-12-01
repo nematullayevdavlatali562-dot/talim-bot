@@ -1,6 +1,10 @@
 # talim-bot
 
-Telegram ta'lim boti (Gemini). Matn va rasmli uy vazifalarini yechib tushuntiradi.
+Telegram ta'lim boti. Menyu orqali nazorat ishi, slayd va referat tayyorlaydi.
+Ketma-ketlik: bo'lim tugmasi, mavzu, ko'rinish (PDF, rasm yoki matn).
+Bot erkin suhbat qilmaydi: faqat tugmalar va buyruqlar ishlaydi.
+
+PDF uchun `fonts/` dagi DejaVu shrifti ishlatiladi (litsenziya: `fonts/LICENSE-DejaVu.txt`).
 
 ## Sozlash
 Environment variables:

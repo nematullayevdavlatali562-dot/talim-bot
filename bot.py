@@ -12,6 +12,8 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiohttp import web
 
+import pdf_maker
+
 # --- TOKEN VA KALITLAR ---
 # Environment variable bo'lsa u ishlatiladi, bo'lmasa quyidagi standart qiymatlar.
 # DIQQAT: bu qiymatlar ochiq repoda. Tez orada almashtirib, faqat env orqali bering.
@@ -52,7 +54,7 @@ TG_LIMIT = 4000  # Telegram xabari 4096 belgidan oshmasligi kerak
 RETRY_STATUSES = {429, 500, 502, 503, 504}
 
 # Admin Telegram ID lari (vergul bilan). ID ni bilish uchun botga /myid yuboring.
-DEFAULT_ADMIN_IDS = ""
+DEFAULT_ADMIN_IDS = "6119649341"
 ADMIN_IDS = {int(x) for x in (os.getenv("ADMIN_IDS", "").strip() or DEFAULT_ADMIN_IDS).replace(" ", "").split(",") if x.lstrip("-").isdigit()}
 
 bot = Bot(token=TELEGRAM_BOT_TOKEN)
@@ -137,7 +139,8 @@ class NoVisionError(Exception):
 
 
 async def call_openai_compatible(name: str, url: str, api_key: str, models: list,
-                                 prompt_text: str, image_bytes: bytes = None, extra_headers: dict = None) -> str:
+                                 prompt_text: str, image_bytes: bytes = None, extra_headers: dict = None,
+                                 max_tokens: int = 4096) -> str:
     if image_bytes:
         b64 = base64.b64encode(image_bytes).decode("utf-8")
         user_content = [
@@ -148,7 +151,7 @@ async def call_openai_compatible(name: str, url: str, api_key: str, models: list
         user_content = prompt_text
 
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json", **(extra_headers or {})}
-    timeout = aiohttp.ClientTimeout(total=120)
+    timeout = aiohttp.ClientTimeout(total=180)
     last_error = None
     for model in models:
         payload = {
@@ -158,7 +161,7 @@ async def call_openai_compatible(name: str, url: str, api_key: str, models: list
                 {"role": "user", "content": user_content},
             ],
             "temperature": 0.7,
-            "max_tokens": 4096,
+            "max_tokens": max_tokens,
         }
         for attempt in range(3):
             try:
@@ -200,23 +203,24 @@ async def call_openai_compatible(name: str, url: str, api_key: str, models: list
     raise last_error
 
 
-async def call_groq_api(prompt_text: str, image_bytes: bytes = None) -> str:
+async def call_groq_api(prompt_text: str, image_bytes: bytes = None, max_tokens: int = 4096) -> str:
     models = GROQ_VISION_MODELS if image_bytes else GROQ_TEXT_MODELS
-    return await call_openai_compatible("Groq", GROQ_URL, GROQ_API_KEY, models, prompt_text, image_bytes)
+    return await call_openai_compatible("Groq", GROQ_URL, GROQ_API_KEY, models, prompt_text, image_bytes,
+                                        max_tokens=max_tokens)
 
 
-async def call_openrouter_api(prompt_text: str, image_bytes: bytes = None) -> str:
+async def call_openrouter_api(prompt_text: str, image_bytes: bytes = None, max_tokens: int = 4096) -> str:
     return await call_openai_compatible(
         "OpenRouter", OPENROUTER_URL, OPENROUTER_API_KEY, OPENROUTER_MODELS, prompt_text, image_bytes,
-        extra_headers={"X-Title": "talim-bot"},
+        extra_headers={"X-Title": "talim-bot"}, max_tokens=max_tokens,
     )
 
 
-async def call_ai(prompt_text: str, image_bytes: bytes = None) -> str:
+async def call_ai(prompt_text: str, image_bytes: bytes = None, max_tokens: int = 4096) -> str:
     if OPENROUTER_API_KEY:
-        return await call_openrouter_api(prompt_text, image_bytes)
+        return await call_openrouter_api(prompt_text, image_bytes, max_tokens=max_tokens)
     if GROQ_API_KEY:
-        return await call_groq_api(prompt_text, image_bytes)
+        return await call_groq_api(prompt_text, image_bytes, max_tokens=max_tokens)
     return await call_gemini_api(prompt_text, image_bytes)
 
 
@@ -493,38 +497,49 @@ MAIN_MENU = types.ReplyKeyboardMarkup(
 
 class Task(StatesGroup):
     topic = State()
+    fmt = State()
 
+
+FORMAT_RULES = (
+    "Javobni faqat o'zbek tilida (lotin yozuvida) yoz. Markdown ishlat: bo'lim sarlavhalari \"## \" bilan, "
+    "ro'yxat bandlari \"- \" bilan boshlansin. Jadval, emoji va kirish so'zlari (\"Mana\", \"Albatta\") ishlatma, "
+    "oxirida qo'shimcha savol yoki taklif yozma."
+)
 
 TASKS = {
     BTN_NAZORAT: {
         "name": "Nazorat ishi",
+        "max_tokens": 6000,
         "prompt": (
             "Quyidagi mavzu bo'yicha nazorat ishi tayyorla: \"{topic}\".\n"
-            "Tuzilishi: 1) 10 ta test savoli (A, B, C, D variantlari bilan); "
-            "2) 3 ta ochiq savol yoki masala; 3) oxirida \"Javoblar\" bo'limida test javoblari "
-            "va ochiq savollarning qisqa, bosqichma-bosqich yechimlari."
+            "Tuzilishi: \"## Test savollari\" bo'limida 10 ta test savoli (har birida A), B), C), D) variantlari alohida qatorda); "
+            "\"## Ochiq savollar\" bo'limida 3 ta ochiq savol yoki masala; "
+            "\"## Javoblar\" bo'limida test javoblari va ochiq savollarning qisqa, bosqichma-bosqich yechimlari.\n"
         ),
     },
     BTN_SLAYD: {
         "name": "Slayd",
+        "slides": True,
+        "max_tokens": 4000,
         "prompt": (
-            "Gamma.app da taqdimot yaratish uchun quyidagi mavzu bo'yicha matn tayyorla: \"{topic}\".\n"
-            "8-10 ta slayd. Har bir slayd uchun: \"Slayd N: sarlavha\" qatori, so'ng 3-5 ta qisqa band. "
-            "Birinchi slayd titul, ikkinchisi reja, oxirgisi xulosa bo'lsin. "
-            "Slaydlarni \"---\" qatori bilan ajrat. Boshqa izoh yozma."
+            "Quyidagi mavzu bo'yicha taqdimot slaydlari matnini tayyorla: \"{topic}\".\n"
+            "8-10 ta slayd. Har bir slayd \"## Slayd N: sarlavha\" qatori bilan boshlansin, so'ng 3-5 ta qisqa band (\"- \" bilan). "
+            "Birinchi slayd reja, oxirgisi xulosa bo'lsin. Slaydlar orasiga \"---\" qatorini qo'y.\n"
         ),
-        "after": "💡 Bu matnni nusxalab gamma.app saytida «Paste in text» bo'limiga qo'ying, taqdimot o'zi tayyor bo'ladi.",
     },
     BTN_REFERAT: {
         "name": "Referat",
+        "max_tokens": 8000,
         "prompt": (
             "Quyidagi mavzu bo'yicha referat (mustaqil ish) yoz: \"{topic}\".\n"
-            "Tuzilishi: Reja, Kirish, 3-4 ta asosiy bo'lim (har biri bir necha to'liq abzats), "
-            "Xulosa, Foydalanilgan adabiyotlar (faqat mavjudligi aniq ma'lum manbalar). "
-            "Ilmiy uslubda, taxminan 1500-2000 so'z."
+            "Bo'limlar: \"## Reja\", \"## Kirish\", 3-4 ta asosiy bo'lim (har biri bir necha to'liq abzats), "
+            "\"## Xulosa\", \"## Foydalanilgan adabiyotlar\" (faqat mavjudligi aniq ma'lum manbalar). "
+            "Ilmiy uslubda, taxminan 1500-2000 so'z.\n"
         ),
     },
 }
+
+MENU_HINT = "Iltimos, pastdagi tugmalardan birini tanlang 👇"
 
 
 @dp.message(Command("start"))
@@ -532,9 +547,8 @@ async def start_handler(message: types.Message, state: FSMContext):
     await state.clear()
     await message.answer(
         "Assalomu alaykum! 📚\n\n"
-        "Men sizning sun'iy intellekt asosidagi ta'lim yordamchingizman.\n"
-        "• Pastdagi tugmalardan birini tanlang: nazorat ishi, slayd yoki referat tayyorlab beraman.\n"
-        "• Yoki istalgan savolingizni yozing yoki uy vazifasi rasmini yuboring.",
+        "Men nazorat ishi, slayd va referat tayyorlab beraman.\n"
+        "1) Pastdagi tugmalardan birini tanlang\n2) Mavzuni yozing\n3) Ko'rinishni tanlang: PDF, rasm yoki matn",
         reply_markup=MAIN_MENU,
     )
 
@@ -543,7 +557,7 @@ async def start_handler(message: types.Message, state: FSMContext):
 @dp.message(Command("cancel"))
 async def stop_handler(message: types.Message, state: FSMContext):
     await state.clear()
-    await message.answer("🛑 To'xtatildi. Kerakli bo'limni tanlang yoki savolingizni yozing.", reply_markup=MAIN_MENU)
+    await message.answer("🛑 To'xtatildi. " + MENU_HINT, reply_markup=MAIN_MENU)
 
 
 @dp.message(F.text.in_(set(TASKS)))
@@ -557,64 +571,133 @@ async def task_menu(message: types.Message, state: FSMContext):
     )
 
 
+_busy = set()  # bir foydalanuvchi bir vaqtda faqat bitta hujjat buyurtma qila oladi
+
+FORMATS = {"pdf": "📄 PDF", "img": "🖼 Rasm", "txt": "📝 Matn"}
+FORMAT_KB = types.InlineKeyboardMarkup(inline_keyboard=[[
+    types.InlineKeyboardButton(text=label, callback_data=f"fmt:{key}") for key, label in FORMATS.items()
+]])
+
+
 @dp.message(StateFilter(Task.topic), F.text, ~F.text.startswith("/"))
 async def task_topic(message: types.Message, state: FSMContext):
-    topic = message.text.strip()
+    topic = " ".join(message.text.split())
     if len(topic) < 3:
         return await message.answer("Mavzuni to'liqroq yozing (kamida 3 ta belgi).")
+    if len(topic) > 200:
+        return await message.answer("Mavzu juda uzun. 200 belgigacha qisqaroq yozing.")
     data = await state.get_data()
-    task = TASKS.get(data.get("task"))
-    await state.clear()
-    if not task:
-        return await message.answer("Bo'limni qaytadan tanlang.", reply_markup=MAIN_MENU)
+    if data.get("task") not in TASKS:
+        await state.clear()
+        return await message.answer(MENU_HINT, reply_markup=MAIN_MENU)
+    await state.update_data(topic=topic)
+    await state.set_state(Task.fmt)
+    await message.answer(f"Mavzu: «{topic}»\nQaysi ko'rinishda olmoqchisiz?", reply_markup=FORMAT_KB)
 
-    processing_msg = await message.answer(f"⏳ «{topic[:100]}» mavzusida {task['name'].lower()} tayyorlanmoqda, 1-2 daqiqa kuting...")
+
+@dp.message(StateFilter(Task.fmt))
+async def task_fmt_reminder(message: types.Message):
+    await message.answer("Yuqoridagi tugmalardan ko'rinishni tanlang 👆", reply_markup=FORMAT_KB)
+
+
+def render_images(pdf_bytes: bytes) -> list:
+    """PDF sahifalarini PNG rasmlarga aylantiradi."""
+    import fitz  # PyMuPDF
+    images = []
+    with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+        for page in doc:
+            images.append(page.get_pixmap(dpi=120).tobytes("png"))
+    return images
+
+
+async def send_images(message: types.Message, images: list, caption: str):
+    for start in range(0, len(images), 10):  # Telegram albomida ko'pi bilan 10 ta rasm
+        batch = images[start:start + 10]
+        media = [
+            types.InputMediaPhoto(
+                media=types.BufferedInputFile(img, filename=f"sahifa_{start + i + 1}.png"),
+                caption=caption if start == 0 and i == 0 else None,
+            )
+            for i, img in enumerate(batch)
+        ]
+        if len(media) == 1:
+            await message.answer_photo(media[0].media, caption=media[0].caption)
+        else:
+            await message.answer_media_group(media)
+
+
+@dp.callback_query(StateFilter(Task.fmt), F.data.startswith("fmt:"))
+async def task_format(call: types.CallbackQuery, state: FSMContext):
+    fmt = call.data.split(":", 1)[1]
+    data = await state.get_data()
+    task, topic = TASKS.get(data.get("task")), data.get("topic")
+    await state.clear()
+    await call.answer()
+    message = call.message
+    if fmt not in FORMATS or not task or not topic:
+        return await message.answer(MENU_HINT, reply_markup=MAIN_MENU)
+    uid = call.from_user.id
+    if uid in _busy:
+        return await message.answer("⏳ Oldingi buyurtmangiz hali tayyorlanmoqda, biroz kuting.")
+
     try:
-        answer_text = await call_ai(task["prompt"].format(topic=topic[:300]))
+        await message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    _busy.add(uid)
+    processing_msg = await message.answer(
+        f"⏳ «{topic}» mavzusida {task['name'].lower()} ({FORMATS[fmt]}) tayyorlanmoqda. Bu 1-3 daqiqa vaqt oladi..."
+    )
+    caption = f"✅ {task['name']}: «{topic}»"
+    try:
+        await bot.send_chat_action(message.chat.id, "typing" if fmt == "txt" else "upload_document")
+        text = await call_ai(task["prompt"].format(topic=topic) + FORMAT_RULES, max_tokens=task["max_tokens"])
+        if len(text.strip()) < 200:
+            raise RuntimeError(f"AI juda qisqa javob qaytardi: {text[:200]!r}")
+
+        if fmt == "txt":
+            await safe_delete(message.chat.id, processing_msg.message_id)
+            await message.answer(caption)
+            await send_long(message, text, reply_markup=MAIN_MENU)
+            return
+
+        pdf_bytes = await asyncio.to_thread(pdf_maker.build_pdf, task["name"], topic, text, task.get("slides", False))
+        if fmt == "img":
+            try:
+                images = await asyncio.to_thread(render_images, pdf_bytes)
+                await safe_delete(message.chat.id, processing_msg.message_id)
+                await send_images(message, images, caption)
+                await message.answer("Yana nima kerak?", reply_markup=MAIN_MENU)
+                return
+            except Exception:
+                logging.exception("Rasmga aylantirishda xatolik, PDF yuboriladi")
+                caption += "\n(Rasm tayyorlab bo'lmadi, PDF ko'rinishida yuborildi)"
+
         await safe_delete(message.chat.id, processing_msg.message_id)
-        await send_long(message, answer_text)
-        if task.get("after"):
-            await message.answer(task["after"])
-        await message.answer("✅ Tayyor. Yana nima kerak?", reply_markup=MAIN_MENU)
+        await message.answer_document(
+            types.BufferedInputFile(pdf_bytes, filename=pdf_maker.safe_filename(topic, task["name"])),
+            caption=caption + "\nTopshirishdan oldin o'qib chiqing va faktlarni tekshiring.",
+            reply_markup=MAIN_MENU,
+        )
     except Exception as e:
         logging.exception("%s tayyorlashda xatolik", task["name"])
         await safe_delete(message.chat.id, processing_msg.message_id)
         await message.answer(user_error_text(e), reply_markup=MAIN_MENU)
+    finally:
+        _busy.discard(uid)
 
 
-@dp.message(F.text, ~F.text.startswith("/"))
-async def handle_text_message(message: types.Message):
-    processing_msg = await message.answer("⏳ Savolingiz tahlil qilinmoqda...")
-    try:
-        answer_text = await call_ai(message.text)
-        await safe_delete(message.chat.id, processing_msg.message_id)
-        await send_long(message, answer_text, reply_markup=MAIN_MENU)
-    except Exception as e:
-        logging.exception("Matnli so'rovda xatolik")
-        await safe_delete(message.chat.id, processing_msg.message_id)
-        await message.answer(user_error_text(e), reply_markup=MAIN_MENU)
-
-
-@dp.message(F.photo)
-async def handle_photo_message(message: types.Message, state: FSMContext):
-    await state.clear()
-    processing_msg = await message.answer("🖼 Rasm tahlil qilinmoqda, biroz kuting...")
-    try:
-        file_info = await bot.get_file(message.photo[-1].file_id)
-        photo_bytes = await bot.download_file(file_info.file_path)
-        caption_text = message.caption or "Ushbu rasmdagi masala yoki topshiriqni batafsil yechib tushuntirib bering."
-        answer_text = await call_ai(caption_text, image_bytes=photo_bytes.read())
-        await safe_delete(message.chat.id, processing_msg.message_id)
-        await send_long(message, answer_text, reply_markup=MAIN_MENU)
-    except Exception as e:
-        logging.exception("Rasmli so'rovda xatolik")
-        await safe_delete(message.chat.id, processing_msg.message_id)
-        await message.answer(user_error_text(e), reply_markup=MAIN_MENU)
+@dp.callback_query(F.data.startswith("fmt:"))
+async def stale_format(call: types.CallbackQuery):
+    await call.answer("Bu so'rov eskirgan. Menyudan qaytadan tanlang.", show_alert=True)
 
 
 @dp.message()
-async def handle_other(message: types.Message):
-    await message.answer("Menga matnli savol yoki rasm yuboring, yoki pastdagi tugmalardan birini tanlang 🙂", reply_markup=MAIN_MENU)
+async def handle_other(message: types.Message, state: FSMContext):
+    # Bot erkin suhbat qilmaydi: faqat menyu tugmalari va buyruqlar ishlaydi
+    if (message.text or "").startswith("/"):
+        return await message.answer("Bunday buyruq yo'q. " + MENU_HINT, reply_markup=MAIN_MENU)
+    await message.answer(MENU_HINT, reply_markup=MAIN_MENU)
 
 
 async def handle_ping(request):

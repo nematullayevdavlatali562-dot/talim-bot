@@ -36,8 +36,14 @@ def _models(env: str, default: str) -> list:
 GROQ_TEXT_MODELS = _models("GROQ_MODEL", "openai/gpt-oss-120b,qwen/qwen3.8-27b,llama-3.3-70b-versatile")
 GROQ_VISION_MODELS = _models("GROQ_VISION_MODEL", "qwen/qwen3.8-27b,meta-llama/llama-4-scout-17b-16e-instruct")
 
-if not TELEGRAM_BOT_TOKEN or not (GROQ_API_KEY or GEMINI_KEYS):
-    raise SystemExit("TELEGRAM_BOT_TOKEN va GROQ_API_KEY yoki GEMINI_API_KEY topilmadi")
+# OpenRouter: OPENROUTER_API_KEY bo'lsa birinchi navbatda shu ishlatiladi
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+# openrouter/free bepul modellardan birini o'zi tanlaydi (rasm kelsa rasmni tushunadiganini)
+OPENROUTER_MODELS = _models("OPENROUTER_MODEL", "openrouter/free")
+
+if not TELEGRAM_BOT_TOKEN or not (OPENROUTER_API_KEY or GROQ_API_KEY or GEMINI_KEYS):
+    raise SystemExit("TELEGRAM_BOT_TOKEN va AI kaliti (OPENROUTER_API_KEY, GROQ_API_KEY yoki GEMINI_API_KEY) topilmadi")
 
 TG_LIMIT = 4000  # Telegram xabari 4096 belgidan oshmasligi kerak
 RETRY_STATUSES = {429, 500, 502, 503, 504}
@@ -123,20 +129,19 @@ class NoVisionError(Exception):
     pass
 
 
-async def call_groq_api(prompt_text: str, image_bytes: bytes = None) -> str:
+async def call_openai_compatible(name: str, url: str, api_key: str, models: list,
+                                 prompt_text: str, image_bytes: bytes = None, extra_headers: dict = None) -> str:
     if image_bytes:
         b64 = base64.b64encode(image_bytes).decode("utf-8")
         user_content = [
             {"type": "text", "text": prompt_text},
             {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
         ]
-        models = GROQ_VISION_MODELS
     else:
         user_content = prompt_text
-        models = GROQ_TEXT_MODELS
 
-    headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
-    timeout = aiohttp.ClientTimeout(total=90)
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json", **(extra_headers or {})}
+    timeout = aiohttp.ClientTimeout(total=120)
     last_error = None
     for model in models:
         payload = {
@@ -146,41 +151,63 @@ async def call_groq_api(prompt_text: str, image_bytes: bytes = None) -> str:
                 {"role": "user", "content": user_content},
             ],
             "temperature": 0.7,
-            "max_completion_tokens": 4096,
+            "max_tokens": 4096,
         }
         for attempt in range(3):
             try:
                 async with aiohttp.ClientSession(timeout=timeout) as session:
-                    async with session.post(GROQ_URL, headers=headers, json=payload) as response:
+                    async with session.post(url, headers=headers, json=payload) as response:
                         res_json = await response.json(content_type=None)
                         status = response.status
             except (aiohttp.ClientError, asyncio.TimeoutError) as e:
                 last_error = e
-                logging.warning("Groq %s tarmoq xatosi: %s", model, e)
+                logging.warning("%s %s tarmoq xatosi: %s", name, model, e)
                 await asyncio.sleep(3 * (attempt + 1))
                 continue
 
-            if status == 200:
+            if status == 200 and isinstance(res_json, dict) and not res_json.get("error"):
                 try:
                     text = (res_json["choices"][0]["message"].get("content") or "").strip()
                 except (KeyError, IndexError, TypeError):
                     text = ""
-                return text or "Javob olinmadi. Savolni qayta yuboring."
+                if text:
+                    return text
+                logging.warning("%s %s: bo'sh javob, qayta urinilmoqda", name, model)
+                continue  # bo'sh javob: qayta urinib ko'ramiz
 
+            err = res_json.get("error") if isinstance(res_json, dict) else None
+            code = (err or {}).get("code") if isinstance(err, dict) else None
+            status = code if isinstance(code, int) and status == 200 else status
             last_error = GeminiError(status, res_json)
-            logging.warning("Groq %s: status %s: %s", model, status, res_json)
-            if status in (401, 403):
-                raise last_error  # kalit noto'g'ri, boshqa model yordam bermaydi
+            logging.warning("%s %s: status %s: %s", name, model, status, res_json)
+            if status in (401, 402, 403):
+                raise last_error  # kalit yoki hisob muammosi, boshqa model yordam bermaydi
             if status in RETRY_STATUSES:
                 await asyncio.sleep(5 * (attempt + 1))
                 continue
             break  # 400/404: model mavjud emas yoki rasmni qo'llamaydi, keyingi modelga
+    if last_error is None:
+        return "Javob olinmadi. Savolni qayta yuboring."
     if image_bytes and isinstance(last_error, GeminiError) and last_error.status in (400, 404):
         raise NoVisionError()
     raise last_error
 
 
+async def call_groq_api(prompt_text: str, image_bytes: bytes = None) -> str:
+    models = GROQ_VISION_MODELS if image_bytes else GROQ_TEXT_MODELS
+    return await call_openai_compatible("Groq", GROQ_URL, GROQ_API_KEY, models, prompt_text, image_bytes)
+
+
+async def call_openrouter_api(prompt_text: str, image_bytes: bytes = None) -> str:
+    return await call_openai_compatible(
+        "OpenRouter", OPENROUTER_URL, OPENROUTER_API_KEY, OPENROUTER_MODELS, prompt_text, image_bytes,
+        extra_headers={"X-Title": "talim-bot"},
+    )
+
+
 async def call_ai(prompt_text: str, image_bytes: bytes = None) -> str:
+    if OPENROUTER_API_KEY:
+        return await call_openrouter_api(prompt_text, image_bytes)
     if GROQ_API_KEY:
         return await call_groq_api(prompt_text, image_bytes)
     return await call_gemini_api(prompt_text, image_bytes)

@@ -1,23 +1,26 @@
 import asyncio
-import json
+import base64
 import logging
 import os
 import sys
+
+import aiohttp
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import Command
 from aiohttp import web
-import aiohttp
 
 # --- TOKEN VA KALITLAR (environment variables orqali) ---
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 GEMINI_AUTH_TOKEN = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "").strip() or "gemini-flash-lite-latest"
 PORT = int(os.getenv("PORT", 10000))
+SELF_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip()  # Render o'zi beradi
 
 if not TELEGRAM_BOT_TOKEN or not GEMINI_AUTH_TOKEN:
     raise SystemExit("TELEGRAM_BOT_TOKEN va GEMINI_API_KEY environment variable lari kerak")
 
 TG_LIMIT = 4000  # Telegram xabari 4096 belgidan oshmasligi kerak
+RETRY_STATUSES = {429, 500, 502, 503, 504}
 
 bot = Bot(token=TELEGRAM_BOT_TOKEN)
 dp = Dispatcher()
@@ -28,56 +31,69 @@ SYSTEM_INSTRUCTION = (
     "Javoblaringizni doimo tushunarli, bosqichma-bosqich va o'zbek tilida bering."
 )
 
-async def call_gemini_api(prompt_text: str, image_bytes: bytes = None):
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
 
-    headers = {
-        "Content-Type": "application/json",
-        "x-goog-api-key": GEMINI_AUTH_TOKEN,
-    }
-    
+class GeminiError(Exception):
+    def __init__(self, status: int, body):
+        super().__init__(f"Gemini API xatosi ({status}): {body}")
+        self.status = status
+
+
+def extract_text(res_json: dict) -> str:
+    candidates = res_json.get("candidates") or []
+    if not candidates:
+        reason = (res_json.get("promptFeedback") or {}).get("blockReason")
+        if reason:
+            return "Bu so'rovga javob bera olmayman. Savolni boshqacha yozib ko'ring."
+        return "Javob olinmadi. Savolni qayta yuboring."
+    parts = (candidates[0].get("content") or {}).get("parts") or []
+    text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+    return text or "Javob olinmadi. Savolni qayta yuboring."
+
+
+async def call_gemini_api(prompt_text: str, image_bytes: bytes = None) -> str:
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+    headers = {"Content-Type": "application/json", "x-goog-api-key": GEMINI_AUTH_TOKEN}
+
     parts = [{"text": prompt_text}]
-    
     if image_bytes:
-        import base64
-        base64_image = base64.b64encode(image_bytes).decode("utf-8")
-        parts.append({
-            "inline_data": {
-                "mime_type": "image/jpeg",
-                "data": base64_image
-            }
-        })
-        
+        parts.append({"inline_data": {"mime_type": "image/jpeg",
+                                      "data": base64.b64encode(image_bytes).decode("utf-8")}})
+
     payload = {
-        "contents": [
-            {
-                "role": "user",
-                "parts": parts
-            }
-        ],
-        "systemInstruction": {
-            "parts": [{"text": SYSTEM_INSTRUCTION}]
-        },
-        "generationConfig": {
-            "temperature": 0.7
-        }
+        "contents": [{"role": "user", "parts": parts}],
+        "systemInstruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
+        "generationConfig": {"temperature": 0.7},
     }
-    
+
     timeout = aiohttp.ClientTimeout(total=60)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.post(url, headers=headers, json=payload) as response:
-            res_json = await response.json(content_type=None)
-            if response.status != 200:
-                raise Exception(f"API xatosi ({response.status}): {res_json}")
-            
-            try:
-                return res_json["candidates"][0]["content"]["parts"][0]["text"]
-            except (KeyError, IndexError):
-                return "Kutilmagan formatdagi javob keldi."
+    last_error = None
+    for attempt in range(3):
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(url, headers=headers, json=payload) as response:
+                    res_json = await response.json(content_type=None)
+                    if response.status == 200:
+                        return extract_text(res_json)
+                    last_error = GeminiError(response.status, res_json)
+                    if response.status not in RETRY_STATUSES:
+                        raise last_error
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            last_error = e
+        logging.warning("Gemini urinish %s muvaffaqiyatsiz: %s", attempt + 1, last_error)
+        await asyncio.sleep(3 * (attempt + 1))
+    raise last_error
+
+
+def user_error_text(e: Exception) -> str:
+    if isinstance(e, GeminiError) and e.status == 429:
+        return "⏳ Hozir so'rovlar juda ko'p. 1 daqiqadan keyin qayta yozing."
+    return "❌ Xatolik yuz berdi. Birozdan keyin qayta urinib ko'ring."
+
 
 async def send_long(message: types.Message, text: str):
     for i in range(0, len(text), TG_LIMIT):
         await message.answer(text[i:i + TG_LIMIT])
+
 
 async def safe_delete(chat_id: int, message_id: int):
     try:
@@ -85,70 +101,91 @@ async def safe_delete(chat_id: int, message_id: int):
     except Exception:
         pass
 
+
 @dp.message(Command("start"))
 async def start_handler(message: types.Message):
     await message.answer(
         "Assalomu alaykum! 📚\n\n"
         "Men sizning Gemini AI asosidagi shaxsiy ta'lim yordamchingizman. Menga quyidagilarni yuborishingiz mumkin:\n"
         "• Matn ko'rinishidagi savollar va masalalar\n"
-        "• Uy vazifasi tushirilgan **rasmlar** (kitob yoki daftar fotosi)\n\n"
+        "• Uy vazifasi tushirilgan rasmlar (kitob yoki daftar fotosi)\n\n"
         "Qani, qanday savolingiz bor?"
     )
 
-@dp.message(F.text)
-async def handle_text_message(message: types.Message):
-    user_text = message.text
-    processing_msg = await message.answer("⏳ Savolingiz tahlil qilinmoqda...")
 
+@dp.message(F.text, ~F.text.startswith("/"))
+async def handle_text_message(message: types.Message):
+    processing_msg = await message.answer("⏳ Savolingiz tahlil qilinmoqda...")
     try:
-        answer_text = await call_gemini_api(user_text)
+        answer_text = await call_gemini_api(message.text)
         await safe_delete(message.chat.id, processing_msg.message_id)
         await send_long(message, answer_text)
-    except Exception:
+    except Exception as e:
         logging.exception("Matnli so'rovda xatolik")
         await safe_delete(message.chat.id, processing_msg.message_id)
-        await message.answer("❌ Xatolik yuz berdi. Birozdan keyin qayta urinib ko'ring.")
+        await message.answer(user_error_text(e))
+
 
 @dp.message(F.photo)
 async def handle_photo_message(message: types.Message):
     processing_msg = await message.answer("🖼 Rasm tahlil qilinmoqda, biroz kuting...")
-
     try:
-        photo = message.photo[-1]
-        file_info = await bot.get_file(photo.file_id)
+        file_info = await bot.get_file(message.photo[-1].file_id)
         photo_bytes = await bot.download_file(file_info.file_path)
-        image_bytes = photo_bytes.read()
-        
-        caption_text = message.caption if message.caption else "Ushbu rasmdagi masala yoki topshiriqni batafsil yechib tushuntirib bering."
-
-        answer_text = await call_gemini_api(caption_text, image_bytes=image_bytes)
-
+        caption_text = message.caption or "Ushbu rasmdagi masala yoki topshiriqni batafsil yechib tushuntirib bering."
+        answer_text = await call_gemini_api(caption_text, image_bytes=photo_bytes.read())
         await safe_delete(message.chat.id, processing_msg.message_id)
         await send_long(message, answer_text)
-    except Exception:
+    except Exception as e:
         logging.exception("Rasmli so'rovda xatolik")
         await safe_delete(message.chat.id, processing_msg.message_id)
-        await message.answer("❌ Rasmni o'qishda xatolik yuz berdi. Qayta urinib ko'ring.")
+        await message.answer(user_error_text(e))
+
+
+@dp.message()
+async def handle_other(message: types.Message):
+    await message.answer("Menga matnli savol yoki rasm yuboring 🙂")
+
 
 async def handle_ping(request):
     return web.Response(text="Bot ishlayapti!")
+
 
 async def web_server():
     app = web.Application()
     app.router.add_get("/", handle_ping)
     runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", PORT)
-    await site.start()
+    await web.TCPSite(runner, "0.0.0.0", PORT).start()
+
+
+async def keep_awake():
+    """Render bepul tarifi 15 daqiqa so'rovsiz uxlab qolmasligi uchun o'ziga so'rov yuboradi."""
+    if not SELF_URL:
+        return
+    await asyncio.sleep(60)
+    while True:
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as s:
+                async with s.get(SELF_URL):
+                    pass
+        except Exception as e:
+            logging.warning("keep_awake xatosi: %s", e)
+        await asyncio.sleep(600)
+
 
 async def main():
     logging.basicConfig(level=logging.INFO, stream=sys.stdout)
-    print("🤖 Gemini Ta'lim boti ishga tushdi...")
-    
-    asyncio.create_task(web_server())
-    
-    await bot.delete_webhook(drop_pending_updates=True)
-    await dp.start_polling(bot)
+    print("🤖 Gemini Ta'lim boti ishga tushdi...", flush=True)
+
+    background = [asyncio.create_task(web_server()), asyncio.create_task(keep_awake())]
+    try:
+        await bot.delete_webhook(drop_pending_updates=True)
+        await dp.start_polling(bot)
+    finally:
+        for t in background:
+            t.cancel()
+
 
 if __name__ == "__main__":
     asyncio.run(main())

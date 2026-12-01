@@ -7,6 +7,8 @@ Environment variables:
 - `TELEGRAM_BOT_TOKEN` (majburiy)
 - `GEMINI_API_KEY` (majburiy; bir nechta kalitni vergul bilan yozish mumkin)
 - `GEMINI_MODEL` (ixtiyoriy, standart: `gemini-flash-lite-latest`)
+- `GROQ_API_KEY` (ixtiyoriy; bo'lsa Gemini o'rniga Groq ishlatiladi)
+- `GROQ_MODEL`, `GROQ_VISION_MODEL` (ixtiyoriy, vergul bilan bir nechta model)
 - `PORT` (ixtiyoriy)
 
 Kalitlarni kodga yozmang.

@@ -23,8 +23,21 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "").strip() or "gemini-flash-lite-lates
 PORT = int(os.getenv("PORT", 10000))
 SELF_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip()  # Render o'zi beradi
 
-if not TELEGRAM_BOT_TOKEN or not GEMINI_KEYS:
-    raise SystemExit("TELEGRAM_BOT_TOKEN va GEMINI_API_KEY topilmadi")
+# Groq: GROQ_API_KEY bo'lsa Gemini o'rniga Groq ishlatiladi
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+
+
+def _models(env: str, default: str) -> list:
+    return [m.strip() for m in (os.getenv(env, "").strip() or default).split(",") if m.strip()]
+
+
+# Birinchisi ishlamasa (o'chirilgan bo'lsa) keyingisi sinaladi
+GROQ_TEXT_MODELS = _models("GROQ_MODEL", "openai/gpt-oss-120b,qwen/qwen3.8-27b,llama-3.3-70b-versatile")
+GROQ_VISION_MODELS = _models("GROQ_VISION_MODEL", "qwen/qwen3.8-27b,meta-llama/llama-4-scout-17b-16e-instruct")
+
+if not TELEGRAM_BOT_TOKEN or not (GROQ_API_KEY or GEMINI_KEYS):
+    raise SystemExit("TELEGRAM_BOT_TOKEN va GROQ_API_KEY yoki GEMINI_API_KEY topilmadi")
 
 TG_LIMIT = 4000  # Telegram xabari 4096 belgidan oshmasligi kerak
 RETRY_STATUSES = {429, 500, 502, 503, 504}
@@ -106,7 +119,76 @@ async def call_gemini_api(prompt_text: str, image_bytes: bytes = None) -> str:
     raise last_error
 
 
+class NoVisionError(Exception):
+    pass
+
+
+async def call_groq_api(prompt_text: str, image_bytes: bytes = None) -> str:
+    if image_bytes:
+        b64 = base64.b64encode(image_bytes).decode("utf-8")
+        user_content = [
+            {"type": "text", "text": prompt_text},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+        ]
+        models = GROQ_VISION_MODELS
+    else:
+        user_content = prompt_text
+        models = GROQ_TEXT_MODELS
+
+    headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
+    timeout = aiohttp.ClientTimeout(total=90)
+    last_error = None
+    for model in models:
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": SYSTEM_INSTRUCTION},
+                {"role": "user", "content": user_content},
+            ],
+            "temperature": 0.7,
+            "max_completion_tokens": 4096,
+        }
+        for attempt in range(3):
+            try:
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    async with session.post(GROQ_URL, headers=headers, json=payload) as response:
+                        res_json = await response.json(content_type=None)
+                        status = response.status
+            except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+                last_error = e
+                logging.warning("Groq %s tarmoq xatosi: %s", model, e)
+                await asyncio.sleep(3 * (attempt + 1))
+                continue
+
+            if status == 200:
+                try:
+                    text = (res_json["choices"][0]["message"].get("content") or "").strip()
+                except (KeyError, IndexError, TypeError):
+                    text = ""
+                return text or "Javob olinmadi. Savolni qayta yuboring."
+
+            last_error = GeminiError(status, res_json)
+            logging.warning("Groq %s: status %s: %s", model, status, res_json)
+            if status in (401, 403):
+                raise last_error  # kalit noto'g'ri, boshqa model yordam bermaydi
+            if status in RETRY_STATUSES:
+                await asyncio.sleep(5 * (attempt + 1))
+                continue
+            break  # 400/404: model mavjud emas yoki rasmni qo'llamaydi, keyingi modelga
+    if image_bytes and isinstance(last_error, GeminiError) and last_error.status in (400, 404):
+        raise NoVisionError()
+    raise last_error
+
+
+async def call_ai(prompt_text: str, image_bytes: bytes = None) -> str:
+    if GROQ_API_KEY:
+        return await call_groq_api(prompt_text, image_bytes)
+    return await call_gemini_api(prompt_text, image_bytes)
+
+
 def user_error_text(e: Exception) -> str:
+    if isinstance(e, NoVisionError):
+        return "🖼 Hozircha rasmni o'qiy olmayapman. Savolni matn ko'rinishida yozib yuboring."
     if isinstance(e, GeminiError) and e.status == 429:
         return "⏳ Hozir so'rovlar juda ko'p. 1 daqiqadan keyin qayta yozing."
     return "❌ Xatolik yuz berdi. Birozdan keyin qayta urinib ko'ring."
@@ -128,7 +210,7 @@ async def safe_delete(chat_id: int, message_id: int):
 async def start_handler(message: types.Message):
     await message.answer(
         "Assalomu alaykum! 📚\n\n"
-        "Men sizning Gemini AI asosidagi shaxsiy ta'lim yordamchingizman. Menga quyidagilarni yuborishingiz mumkin:\n"
+        "Men sizning sun'iy intellekt asosidagi shaxsiy ta'lim yordamchingizman. Menga quyidagilarni yuborishingiz mumkin:\n"
         "• Matn ko'rinishidagi savollar va masalalar\n"
         "• Uy vazifasi tushirilgan rasmlar (kitob yoki daftar fotosi)\n\n"
         "Qani, qanday savolingiz bor?"
@@ -139,7 +221,7 @@ async def start_handler(message: types.Message):
 async def handle_text_message(message: types.Message):
     processing_msg = await message.answer("⏳ Savolingiz tahlil qilinmoqda...")
     try:
-        answer_text = await call_gemini_api(message.text)
+        answer_text = await call_ai(message.text)
         await safe_delete(message.chat.id, processing_msg.message_id)
         await send_long(message, answer_text)
     except Exception as e:
@@ -155,7 +237,7 @@ async def handle_photo_message(message: types.Message):
         file_info = await bot.get_file(message.photo[-1].file_id)
         photo_bytes = await bot.download_file(file_info.file_path)
         caption_text = message.caption or "Ushbu rasmdagi masala yoki topshiriqni batafsil yechib tushuntirib bering."
-        answer_text = await call_gemini_api(caption_text, image_bytes=photo_bytes.read())
+        answer_text = await call_ai(caption_text, image_bytes=photo_bytes.read())
         await safe_delete(message.chat.id, processing_msg.message_id)
         await send_long(message, answer_text)
     except Exception as e:

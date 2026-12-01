@@ -7,6 +7,7 @@ services:
     envVars:
       - key: TELEGRAM_BOT_TOKEN
         sync: false
+      # Bir nechta kalitni vergul bilan yozish mumkin; bot ishlaganini o'zi tanlaydi
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODEL

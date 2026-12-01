@@ -11,12 +11,14 @@ from aiohttp import web
 
 # --- TOKEN VA KALITLAR (environment variables orqali) ---
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-GEMINI_AUTH_TOKEN = os.getenv("GEMINI_API_KEY", "").strip()
+# Bir yoki bir nechta kalit, vergul bilan ajratilgan. Ishlaganini o'zi tanlaydi.
+GEMINI_KEYS = [k.strip() for k in os.getenv("GEMINI_API_KEY", "").split(",") if k.strip()]
+_key_idx = 0
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "").strip() or "gemini-flash-lite-latest"
 PORT = int(os.getenv("PORT", 10000))
 SELF_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip()  # Render o'zi beradi
 
-if not TELEGRAM_BOT_TOKEN or not GEMINI_AUTH_TOKEN:
+if not TELEGRAM_BOT_TOKEN or not GEMINI_KEYS:
     raise SystemExit("TELEGRAM_BOT_TOKEN va GEMINI_API_KEY environment variable lari kerak")
 
 TG_LIMIT = 4000  # Telegram xabari 4096 belgidan oshmasligi kerak
@@ -52,7 +54,6 @@ def extract_text(res_json: dict) -> str:
 
 async def call_gemini_api(prompt_text: str, image_bytes: bytes = None) -> str:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
-    headers = {"Content-Type": "application/json", "x-goog-api-key": GEMINI_AUTH_TOKEN}
 
     parts = [{"text": prompt_text}]
     if image_bytes:
@@ -66,19 +67,35 @@ async def call_gemini_api(prompt_text: str, image_bytes: bytes = None) -> str:
     }
 
     timeout = aiohttp.ClientTimeout(total=60)
+    global _key_idx
     last_error = None
     for attempt in range(3):
-        try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(url, headers=headers, json=payload) as response:
-                    res_json = await response.json(content_type=None)
-                    if response.status == 200:
-                        return extract_text(res_json)
-                    last_error = GeminiError(response.status, res_json)
-                    if response.status not in RETRY_STATUSES:
+        retryable = False
+        for offset in range(len(GEMINI_KEYS)):
+            idx = (_key_idx + offset) % len(GEMINI_KEYS)
+            headers = {"Content-Type": "application/json", "x-goog-api-key": GEMINI_KEYS[idx]}
+            try:
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    async with session.post(url, headers=headers, json=payload) as response:
+                        res_json = await response.json(content_type=None)
+                        if response.status == 200:
+                            _key_idx = idx
+                            return extract_text(res_json)
+                        last_error = GeminiError(response.status, res_json)
+                        logging.warning("Kalit #%s: status %s", idx + 1, response.status)
+                        if response.status in (400, 401, 403, 429):
+                            retryable = retryable or response.status == 429
+                            continue  # keyingi kalitni sinab ko'ramiz
+                        if response.status in RETRY_STATUSES:
+                            retryable = True
+                            break
                         raise last_error
-        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-            last_error = e
+            except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+                last_error = e
+                retryable = True
+                break
+        if not retryable:
+            break
         logging.warning("Gemini urinish %s muvaffaqiyatsiz: %s", attempt + 1, last_error)
         await asyncio.sleep(3 * (attempt + 1))
     raise last_error

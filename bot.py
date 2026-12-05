@@ -18,7 +18,253 @@ from aiogram.fsm.state import State, StatesGroup
 from aiohttp import web
 
 import pdf_maker
-import tolov as db
+import asyncpg
+
+# ======================= HISOB, TO'LOV, NARX, REFERAL (oldingi tolov.py) =======================
+
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+REF_PERCENT = int(os.getenv("REF_PERCENT", "10"))          # referal ishlagan summadan necha foiz tushadi
+MIN_WITHDRAW = int(os.getenv("MIN_WITHDRAW", "20000"))     # bonusni yechishning minimal summasi
+MIN_TOPUP = int(os.getenv("MIN_TOPUP", "5000"))            # hisobni to'ldirishning minimal summasi
+
+# Boshlang'ich narxlar (so'm). Admin /narx buyrug'i bilan o'zgartiradi.
+DEFAULT_PRICES = {
+    "nazorat": 5000, "slayd": 5000, "referat": 7000, "kurs": 25000,
+    "essey": 4000, "glossariy": 3000, "test": 4000, "maqola": 5000,
+    "insho": 4000, "tezis": 3000, "krossvord": 3000, "mustaqil": 7000,
+}
+
+# Qaysi vazifa qaysi AI orqali tayyorlanadi (admin /ai bilan o'zgartiradi).
+# Qisqa va tuzilmali ishlar Groq (tez), uzun matnlar OpenRouter.
+DEFAULT_ROUTES = {
+    "nazorat": "groq", "test": "groq", "glossariy": "groq", "krossvord": "groq",
+    "tezis": "groq", "essey": "groq", "insho": "groq",
+    "slayd": "openrouter", "referat": "openrouter", "kurs": "openrouter",
+    "maqola": "openrouter", "mustaqil": "openrouter",
+}
+
+pool = None
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS accounts(uid BIGINT PRIMARY KEY, balance BIGINT NOT NULL DEFAULT 0,
+  bonus BIGINT NOT NULL DEFAULT 0, ref_by BIGINT, ref_earned BIGINT NOT NULL DEFAULT 0, created BIGINT);
+CREATE TABLE IF NOT EXISTS prices(tur TEXT PRIMARY KEY, summa BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS orders(id BIGSERIAL PRIMARY KEY, uid BIGINT, tur TEXT, topic TEXT,
+  price BIGINT, from_bal BIGINT, from_bonus BIGINT, status TEXT DEFAULT 'ok', created BIGINT);
+CREATE TABLE IF NOT EXISTS payments(id BIGSERIAL PRIMARY KEY, uid BIGINT, amount BIGINT,
+  status TEXT DEFAULT 'new', chek TEXT, created BIGINT);
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS chek TEXT;
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, val TEXT);
+CREATE TABLE IF NOT EXISTS ai_route(tur TEXT PRIMARY KEY, provider TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS withdrawals(id BIGSERIAL PRIMARY KEY, uid BIGINT, amount BIGINT,
+  card TEXT, status TEXT DEFAULT 'pending', created BIGINT);
+"""
+
+
+async def init():
+    global pool
+    local = any(h in DATABASE_URL for h in ("localhost", "127.0.0.1"))
+    pool = await asyncpg.create_pool(DATABASE_URL, ssl=None if local else "require",
+                                     min_size=1, max_size=5, statement_cache_size=0)
+    async with pool.acquire() as c:
+        await c.execute(SCHEMA)
+        for tur, summa in DEFAULT_PRICES.items():
+            await c.execute("INSERT INTO prices(tur, summa) VALUES($1,$2) ON CONFLICT DO NOTHING", tur, summa)
+
+
+# ---------------- Hisoblar ----------------
+
+async def ensure_account(uid: int, ref=None) -> bool:
+    """Hisob ochadi. Taklif qilgan odam faqat birinchi marta yozib qo'yiladi."""
+    r = await pool.fetchval(
+        "INSERT INTO accounts(uid, ref_by, created) "
+        "VALUES($1, (SELECT uid FROM accounts WHERE uid=$2 AND uid<>$1), $3) "
+        "ON CONFLICT DO NOTHING RETURNING uid", uid, ref, int(time.time()))
+    return r is not None
+
+
+async def get_account(uid: int):
+    return await pool.fetchrow("SELECT * FROM accounts WHERE uid=$1", uid)
+
+
+async def referral_count(uid: int) -> int:
+    return await pool.fetchval("SELECT COUNT(*) FROM accounts WHERE ref_by=$1", uid)
+
+
+async def credit(uid: int, amount: int) -> int:
+    return await pool.fetchval(
+        "INSERT INTO accounts(uid, balance, created) VALUES($1,$2,$3) "
+        "ON CONFLICT(uid) DO UPDATE SET balance=accounts.balance+$2 RETURNING balance",
+        uid, amount, int(time.time()))
+
+
+# ---------------- Narxlar ----------------
+
+async def price(tur: str) -> int:
+    v = await pool.fetchval("SELECT summa FROM prices WHERE tur=$1", tur)
+    return DEFAULT_PRICES.get(tur, 0) if v is None else v
+
+
+async def set_price(tur: str, summa: int):
+    await pool.execute("INSERT INTO prices(tur, summa) VALUES($1,$2) "
+                       "ON CONFLICT(tur) DO UPDATE SET summa=$2", tur, summa)
+
+
+async def all_prices() -> dict:
+    rows = await pool.fetch("SELECT tur, summa FROM prices")
+    d = dict(DEFAULT_PRICES)
+    d.update({r["tur"]: r["summa"] for r in rows})
+    return d
+
+
+# ---------------- Buyurtma, qaytarish, referal ----------------
+
+async def charge(uid: int, amount: int, tur: str, topic: str):
+    """Hisobdan yechadi (avval asosiy balansdan, keyin bonusdan). Mablag' yetmasa None."""
+    async with pool.acquire() as c, c.transaction():
+        r = await c.fetchrow("SELECT balance, bonus FROM accounts WHERE uid=$1 FOR UPDATE", uid)
+        if not r or r["balance"] + r["bonus"] < amount:
+            return None
+        from_bal = min(r["balance"], amount)
+        from_bonus = amount - from_bal
+        await c.execute("UPDATE accounts SET balance=balance-$1, bonus=bonus-$2 WHERE uid=$3",
+                        from_bal, from_bonus, uid)
+        return await c.fetchval(
+            "INSERT INTO orders(uid,tur,topic,price,from_bal,from_bonus,created) "
+            "VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id",
+            uid, tur, topic[:200], amount, from_bal, from_bonus, int(time.time()))
+
+
+async def refund(order_id: int) -> bool:
+    async with pool.acquire() as c, c.transaction():
+        o = await c.fetchrow("UPDATE orders SET status='refunded' WHERE id=$1 AND status='ok' "
+                             "RETURNING uid, from_bal, from_bonus", order_id)
+        if not o:
+            return False
+        await c.execute("UPDATE accounts SET balance=balance+$1, bonus=bonus+$2 WHERE uid=$3",
+                        o["from_bal"], o["from_bonus"], o["uid"])
+        return True
+
+
+async def pay_referrer(order_id: int):
+    """Buyurtma muvaffaqiyatli bajarilgach, taklif qilgan odamga foiz tushadi. (ref_uid, summa) yoki None."""
+    if REF_PERCENT <= 0:
+        return None
+    async with pool.acquire() as c, c.transaction():
+        o = await c.fetchrow("SELECT uid, price FROM orders WHERE id=$1", order_id)
+        if not o:
+            return None
+        ref = await c.fetchval("SELECT ref_by FROM accounts WHERE uid=$1", o["uid"])
+        bonus = o["price"] * REF_PERCENT // 100
+        if not ref or bonus <= 0:
+            return None
+        await c.execute("UPDATE accounts SET bonus=bonus+$1, ref_earned=ref_earned+$1 WHERE uid=$2",
+                        bonus, ref)
+        return ref, bonus
+
+
+# ---------------- Pul yechish ----------------
+
+async def request_withdraw(uid: int, card: str):
+    async with pool.acquire() as c, c.transaction():
+        bonus = await c.fetchval("SELECT bonus FROM accounts WHERE uid=$1 FOR UPDATE", uid)
+        if not bonus or bonus < MIN_WITHDRAW:
+            return None
+        await c.execute("UPDATE accounts SET bonus=0 WHERE uid=$1", uid)
+        wid = await c.fetchval("INSERT INTO withdrawals(uid, amount, card, created) "
+                               "VALUES($1,$2,$3,$4) RETURNING id", uid, bonus, card, int(time.time()))
+        return wid, bonus
+
+
+async def resolve_withdraw(wid: int, approve: bool):
+    async with pool.acquire() as c, c.transaction():
+        row = await c.fetchrow("SELECT * FROM withdrawals WHERE id=$1 AND status='pending' FOR UPDATE", wid)
+        if not row:
+            return None
+        if approve:
+            await c.execute("UPDATE withdrawals SET status='paid' WHERE id=$1", wid)
+        else:
+            await c.execute("UPDATE withdrawals SET status='rejected' WHERE id=$1", wid)
+            await c.execute("UPDATE accounts SET bonus=bonus+$1 WHERE uid=$2", row["amount"], row["uid"])
+        return row
+
+
+# ---------------- Hisobni to'ldirish (admin tasdiqlaydi) ----------------
+
+async def new_topup(uid: int, amount: int) -> int:
+    return await pool.fetchval("INSERT INTO payments(uid, amount, created) VALUES($1,$2,$3) RETURNING id",
+                               uid, amount, int(time.time()))
+
+
+async def attach_chek(pid: int, uid: int, file_id: str) -> bool:
+    """Chek yuborilgach to'lov 'pending' (admin kutilmoqda) bo'ladi."""
+    r = await pool.fetchval("UPDATE payments SET status='pending', chek=$3 "
+                            "WHERE id=$1 AND uid=$2 AND status='new' RETURNING id", pid, uid, file_id)
+    return r is not None
+
+
+async def resolve_topup(pid: int, approve: bool):
+    """Admin tasdiqlasa balansga qo'shiladi. (uid, amount, balans) qaytaradi; allaqachon hal bo'lgan bo'lsa None."""
+    async with pool.acquire() as c, c.transaction():
+        row = await c.fetchrow("UPDATE payments SET status=$2 WHERE id=$1 AND status='pending' "
+                               "RETURNING uid, amount", pid, "paid" if approve else "rejected")
+        if not row:
+            return None
+        bal = None
+        if approve:
+            bal = await c.fetchval(
+                "INSERT INTO accounts(uid, balance, created) VALUES($1,$2,$3) "
+                "ON CONFLICT(uid) DO UPDATE SET balance=accounts.balance+$2 RETURNING balance",
+                row["uid"], row["amount"], int(time.time()))
+        return row["uid"], row["amount"], bal
+
+
+# ---------------- Sozlamalar va AI yo'nalishi ----------------
+
+async def get_setting(key: str):
+    return await pool.fetchval("SELECT val FROM settings WHERE key=$1", key)
+
+
+async def set_setting(key: str, val: str):
+    await pool.execute("INSERT INTO settings(key, val) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET val=$2", key, val)
+
+
+async def all_routes() -> dict:
+    rows = await pool.fetch("SELECT tur, provider FROM ai_route")
+    d = dict(DEFAULT_ROUTES)
+    d.update({r["tur"]: r["provider"] for r in rows})
+    return d
+
+
+async def get_route(tur: str) -> str:
+    v = await pool.fetchval("SELECT provider FROM ai_route WHERE tur=$1", tur)
+    return v or DEFAULT_ROUTES.get(tur, "openrouter")
+
+
+async def set_route(tur: str, provider: str):
+    await pool.execute("INSERT INTO ai_route(tur, provider) VALUES($1,$2) "
+                       "ON CONFLICT(tur) DO UPDATE SET provider=$2", tur, provider)
+
+
+# ---------------- Statistika ----------------
+
+async def stats() -> dict:
+    q = pool.fetchval
+    today = int(time.time()) - 86400
+    return {
+        "users": await q("SELECT COUNT(*) FROM accounts"),
+        "orders": await q("SELECT COUNT(*) FROM orders WHERE status='ok'"),
+        "orders_today": await q("SELECT COUNT(*) FROM orders WHERE status='ok' AND created>$1", today),
+        "revenue": await q("SELECT COALESCE(SUM(price),0) FROM orders WHERE status='ok'"),
+        "topups": await q("SELECT COALESCE(SUM(amount),0) FROM payments WHERE status='paid'"),
+        "ref_total": await q("SELECT COALESCE(SUM(ref_earned),0) FROM accounts"),
+        "topup_pending": await q("SELECT COUNT(*) FROM payments WHERE status='pending'"),
+        "wd_pending": await q("SELECT COUNT(*) FROM withdrawals WHERE status='pending'"),
+        "wd_paid": await q("SELECT COALESCE(SUM(amount),0) FROM withdrawals WHERE status='paid'"),
+    }
+
+db = sys.modules[__name__]  # db.xxx chaqiruvlari shu faylning o'ziga qaraydi
+
 
 # --- TOKEN VA KALITLAR: faqat environment orqali beriladi (kodga yozilmaydi!) ---
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()

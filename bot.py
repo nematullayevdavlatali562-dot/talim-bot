@@ -1,11 +1,14 @@
 import asyncio
 import base64
 import html
+import io
 import json
 import logging
 import os
+import re
 import sys
 import time
+import zipfile
 
 import aiohttp
 from aiogram import Bot, Dispatcher, F, types
@@ -15,22 +18,16 @@ from aiogram.fsm.state import State, StatesGroup
 from aiohttp import web
 
 import pdf_maker
+import tolov as db
 
-# --- TOKEN VA KALITLAR ---
-# Environment variable bo'lsa u ishlatiladi, bo'lmasa quyidagi standart qiymatlar.
-# DIQQAT: bu qiymatlar ochiq repoda. Tez orada almashtirib, faqat env orqali bering.
-DEFAULT_TELEGRAM_TOKEN = "8786713515:AAGnN4qNudzmaEv5EGkd2SBsmf9OhPBO7u4"
-DEFAULT_GEMINI_KEYS = "AQ.Ab8RN6LcH6Ph3Fb_l5e6DQKOZuuU15HOL-uD3QYy8FL0lry9jw"
-
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip() or DEFAULT_TELEGRAM_TOKEN
-# Bir yoki bir nechta kalit, vergul bilan ajratilgan. Ishlaganini o'zi tanlaydi.
-GEMINI_KEYS = [k.strip() for k in (os.getenv("GEMINI_API_KEY", "").strip() or DEFAULT_GEMINI_KEYS).split(",") if k.strip()]
+# --- TOKEN VA KALITLAR: faqat environment orqali beriladi (kodga yozilmaydi!) ---
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+GEMINI_KEYS = [k.strip() for k in os.getenv("GEMINI_API_KEY", "").split(",") if k.strip()]
 _key_idx = 0
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "").strip() or "gemini-flash-lite-latest"
 PORT = int(os.getenv("PORT", 10000))
-SELF_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip()  # Render o'zi beradi
+SELF_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip()
 
-# Groq: GROQ_API_KEY bo'lsa Gemini o'rniga Groq ishlatiladi
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 
@@ -39,25 +36,24 @@ def _models(env: str, default: str) -> list:
     return [m.strip() for m in (os.getenv(env, "").strip() or default).split(",") if m.strip()]
 
 
-# Birinchisi ishlamasa (o'chirilgan bo'lsa) keyingisi sinaladi
 GROQ_TEXT_MODELS = _models("GROQ_MODEL", "openai/gpt-oss-120b,qwen/qwen3.8-27b,llama-3.3-70b-versatile")
 GROQ_VISION_MODELS = _models("GROQ_VISION_MODEL", "qwen/qwen3.8-27b,meta-llama/llama-4-scout-17b-16e-instruct")
 
-# OpenRouter: OPENROUTER_API_KEY bo'lsa birinchi navbatda shu ishlatiladi
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-# openrouter/free bepul modellardan birini o'zi tanlaydi (rasm kelsa rasmni tushunadiganini)
 OPENROUTER_MODELS = _models("OPENROUTER_MODEL", "openrouter/free")
 
 if not TELEGRAM_BOT_TOKEN or not (OPENROUTER_API_KEY or GROQ_API_KEY or GEMINI_KEYS):
     raise SystemExit("TELEGRAM_BOT_TOKEN va AI kaliti (OPENROUTER_API_KEY, GROQ_API_KEY yoki GEMINI_API_KEY) topilmadi")
+if not db.DATABASE_URL:
+    raise SystemExit("DATABASE_URL topilmadi (hisob, to'lov va referal uchun PostgreSQL kerak)")
 
-TG_LIMIT = 4000  # Telegram xabari 4096 belgidan oshmasligi kerak
+TG_LIMIT = 4000
 RETRY_STATUSES = {429, 500, 502, 503, 504}
 
-# Admin Telegram ID lari (vergul bilan). ID ni bilish uchun botga /myid yuboring.
 DEFAULT_ADMIN_IDS = "6119649341"
-ADMIN_IDS = {int(x) for x in (os.getenv("ADMIN_IDS", "").strip() or DEFAULT_ADMIN_IDS).replace(" ", "").split(",") if x.lstrip("-").isdigit()}
+ADMIN_IDS = {int(x) for x in (os.getenv("ADMIN_IDS", "").strip() or DEFAULT_ADMIN_IDS).replace(" ", "").split(",")
+             if x.lstrip("-").isdigit()}
 
 bot = Bot(token=TELEGRAM_BOT_TOKEN)
 dp = Dispatcher()
@@ -66,13 +62,13 @@ SYSTEM_INSTRUCTION = (
     "Siz tajribali o'qituvchi va o'quv materiallari tayyorlovchi mutaxassissiz. "
     "Faqat so'ralgan hujjat matnini yozing. O'zingizni tanishtirmang, sun'iy intellekt, model yoki yordamchi "
     "ekaningizni hech qachon aytmang. Kirish so'zlari, izohlar va oxirida taklif yoki savol yozmang. "
-    "Matn o'zbek tilida, tushunarli va to'g'ri bo'lsin."
+    "Matn so'ralgan tilda, tushunarli va to'g'ri bo'lsin."
 )
 
 
 class GeminiError(Exception):
     def __init__(self, status: int, body):
-        super().__init__(f"Gemini API xatosi ({status}): {body}")
+        super().__init__(f"AI API xatosi ({status}): {body}")
         self.status = status
 
 
@@ -90,18 +86,15 @@ def extract_text(res_json: dict) -> str:
 
 async def call_gemini_api(prompt_text: str, image_bytes: bytes = None) -> str:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
-
     parts = [{"text": prompt_text}]
     if image_bytes:
         parts.append({"inline_data": {"mime_type": "image/jpeg",
                                       "data": base64.b64encode(image_bytes).decode("utf-8")}})
-
     payload = {
         "contents": [{"role": "user", "parts": parts}],
         "systemInstruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
         "generationConfig": {"temperature": 0.7},
     }
-
     timeout = aiohttp.ClientTimeout(total=60)
     global _key_idx
     last_error = None
@@ -121,7 +114,7 @@ async def call_gemini_api(prompt_text: str, image_bytes: bytes = None) -> str:
                         logging.warning("Kalit #%s: status %s", idx + 1, response.status)
                         if response.status in (400, 401, 403, 429):
                             retryable = retryable or response.status == 429
-                            continue  # keyingi kalitni sinab ko'ramiz
+                            continue
                         if response.status in RETRY_STATUSES:
                             retryable = True
                             break
@@ -186,7 +179,7 @@ async def call_openai_compatible(name: str, url: str, api_key: str, models: list
                 if text:
                     return text
                 logging.warning("%s %s: bo'sh javob, qayta urinilmoqda", name, model)
-                continue  # bo'sh javob: qayta urinib ko'ramiz
+                continue
 
             err = res_json.get("error") if isinstance(res_json, dict) else None
             code = (err or {}).get("code") if isinstance(err, dict) else None
@@ -194,11 +187,11 @@ async def call_openai_compatible(name: str, url: str, api_key: str, models: list
             last_error = GeminiError(status, res_json)
             logging.warning("%s %s: status %s: %s", name, model, status, res_json)
             if status in (401, 402, 403):
-                raise last_error  # kalit yoki hisob muammosi, boshqa model yordam bermaydi
+                raise last_error
             if status in RETRY_STATUSES:
                 await asyncio.sleep(5 * (attempt + 1))
                 continue
-            break  # 400/404: model mavjud emas yoki rasmni qo'llamaydi, keyingi modelga
+            break
     if last_error is None:
         return "Javob olinmadi. Savolni qayta yuboring."
     if image_bytes and isinstance(last_error, GeminiError) and last_error.status in (400, 404):
@@ -219,12 +212,24 @@ async def call_openrouter_api(prompt_text: str, image_bytes: bytes = None, max_t
     )
 
 
-async def call_ai(prompt_text: str, image_bytes: bytes = None, max_tokens: int = 4096) -> str:
-    if OPENROUTER_API_KEY:
-        return await call_openrouter_api(prompt_text, image_bytes, max_tokens=max_tokens)
-    if GROQ_API_KEY:
-        return await call_groq_api(prompt_text, image_bytes, max_tokens=max_tokens)
-    return await call_gemini_api(prompt_text, image_bytes)
+async def call_ai(prompt_text: str, image_bytes: bytes = None, max_tokens: int = 4096, provider: str = None) -> str:
+    """Tanlangan AI (groq yoki openrouter) birinchi sinaladi; ishlamasa ikkinchisi zaxira bo'ladi."""
+    fns = {"groq": call_groq_api, "openrouter": call_openrouter_api}
+    have = {"groq": bool(GROQ_API_KEY), "openrouter": bool(OPENROUTER_API_KEY)}
+    order = ["groq", "openrouter"] if provider == "groq" else ["openrouter", "groq"]
+    order = [p for p in order if have[p]]
+    last_error = None
+    for p in order:
+        try:
+            return await fns[p](prompt_text, image_bytes, max_tokens=max_tokens)
+        except Exception as e:
+            last_error = e
+            logging.warning("%s ishlamadi, keyingisiga o'tilmoqda: %s", p, e)
+    if GEMINI_KEYS:
+        return await call_gemini_api(prompt_text, image_bytes)
+    if last_error:
+        raise last_error
+    raise RuntimeError("AI kaliti sozlanmagan")
 
 
 def user_error_text(e: Exception) -> str:
@@ -236,7 +241,6 @@ def user_error_text(e: Exception) -> str:
 
 
 def clean_markdown(text: str) -> str:
-    """Telegram oddiy matnda ** va ### belgilarini ko'rsatib yuboradi, ularni olib tashlaymiz."""
     lines = []
     for line in text.replace("**", "").replace("__", "").splitlines():
         stripped = line.lstrip()
@@ -268,13 +272,14 @@ async def safe_delete(chat_id: int, message_id: int):
         pass
 
 
+def money(n) -> str:
+    return f"{int(n):,}".replace(",", " ")
+
+
 # --- ADMIN: RUXSAT VA BLOKLASH ---
-# Ro'yxatlar admin chatida qadalgan (pin) JSON faylda saqlanadi.
-# Shuning uchun Render qayta deploy qilganda ham yo'qolmaydi.
 ACL_FILENAME = "talim_bot_users.json"
-# Standart rejim: yopiq. Yangi foydalanuvchi faqat admin ruxsatidan keyin foydalana oladi.
 acl = {"mode": "closed", "mode_explicit": False, "allowed": [], "blocked": [], "users": {}}
-_last_request = {}  # foydalanuvchi -> adminga oxirgi so'rov vaqti
+_last_request = {}
 REQUEST_COOLDOWN = 6 * 3600
 _acl_lock = asyncio.Lock()
 
@@ -294,13 +299,12 @@ def has_access(user_id: int) -> bool:
 
 
 DATA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "users.json")
-_backup_msg = {}  # admin_id -> zaxira fayl turgan xabar ID si
+_backup_msg = {}
 _backup_task = None
 _backup_dirty = False
 
 
 def _apply_acl(data: dict) -> bool:
-    """Saqlangan ma'lumotni xotiraga yuklaydi. Eski ochiq rejimdan o'tgan bo'lsa True qaytaradi."""
     acl["allowed"] = [int(x) for x in data.get("allowed", [])]
     acl["blocked"] = [int(x) for x in data.get("blocked", [])]
     acl["users"] = {str(k): v for k, v in (data.get("users") or {}).items()}
@@ -308,7 +312,6 @@ def _apply_acl(data: dict) -> bool:
         acl["mode"], acl["mode_explicit"] = data.get("mode", "closed"), True
         return False
     if data.get("mode", "open") == "open":
-        # Eski "ochiq" rejimdan o'tish: botdan oldin foydalanganlar ruxsatini saqlab qoladi
         for uid in acl["users"]:
             if int(uid) not in acl["blocked"] and int(uid) not in acl["allowed"]:
                 acl["allowed"].append(int(uid))
@@ -319,8 +322,7 @@ def _apply_acl(data: dict) -> bool:
 
 
 async def load_acl():
-    """Ro'yxatni avval bot ichidagi fayldan, bo'lmasa admin chatidagi zaxiradan o'qiydi."""
-    for admin_id in ADMIN_IDS:  # zaxira xabarni eslab qolamiz (keyin jimgina yangilash uchun)
+    for admin_id in ADMIN_IDS:
         try:
             pm = (await bot.get_chat(admin_id)).pinned_message
             if pm and pm.document and pm.document.file_name == ACL_FILENAME:
@@ -363,10 +365,9 @@ def _write_local():
 
 
 async def _update_backup():
-    """Admin chatidagi bitta zaxira faylni jimgina almashtiradi. Yangi xabar yuborilmaydi."""
     global _backup_dirty
     while _backup_dirty:
-        await asyncio.sleep(5)  # ketma-ket o'zgarishlarni bitta yangilanishga jamlaymiz
+        await asyncio.sleep(5)
         _backup_dirty = False
         await _push_backup()
 
@@ -388,7 +389,6 @@ async def _push_backup():
 
 
 async def save_acl():
-    """Ro'yxatni bot ichida (data/users.json) saqlaydi va zaxirani jimgina yangilaydi."""
     global _backup_task, _backup_dirty
     try:
         _write_local()
@@ -413,12 +413,28 @@ def acl_buttons(user_id: int) -> types.InlineKeyboardMarkup:
     ]])
 
 
-async def notify_admins(text: str, user_id: int):
+async def notify_admins(text: str, user_id: int = None, markup=None):
     for admin_id in ADMIN_IDS:
         try:
-            await bot.send_message(admin_id, text, reply_markup=acl_buttons(user_id))
+            await bot.send_message(admin_id, text, reply_markup=markup or (acl_buttons(user_id) if user_id else None))
         except Exception as e:
             logging.warning("Adminga xabar yuborilmadi: %s", e)
+
+
+async def account_middleware(handler, event, data):
+    """Har bir foydalanuvchiga hisob ochadi. /start ref_<ID> bo'lsa, taklif qilgan odamni yozib qo'yadi."""
+    user = getattr(event, "from_user", None)
+    if user is not None:
+        ref = None
+        if isinstance(event, types.Message) and (event.text or "").startswith("/start"):
+            parts = event.text.split()
+            if len(parts) > 1 and parts[1].startswith("ref_") and parts[1][4:].isdigit():
+                ref = int(parts[1][4:])
+        try:
+            await db.ensure_account(user.id, ref)
+        except Exception:
+            logging.exception("Hisob ochib bo'lmadi")
+    return await handler(event, data)
 
 
 async def access_middleware(handler, event, data):
@@ -437,7 +453,6 @@ async def access_middleware(handler, event, data):
         else:
             await notify_admins(f"🆕 Yangi foydalanuvchi botdan foydalanishni boshladi:\n{user_label(user.id)}", user.id)
 
-    # /myid hammaga ochiq (admin ID sini bilish uchun)
     if isinstance(event, types.Message) and (event.text or "").startswith("/myid"):
         return await handler(event, data)
 
@@ -461,12 +476,13 @@ async def access_middleware(handler, event, data):
     return None
 
 
+dp.message.outer_middleware(account_middleware)
+dp.callback_query.outer_middleware(account_middleware)
 dp.message.outer_middleware(access_middleware)
 dp.callback_query.outer_middleware(access_middleware)
 
 
 def parse_target(message: types.Message):
-    """ID ni buyruqdan (/block 123) yoki javob berilgan xabardan oladi."""
     parts = (message.text or "").split()
     if len(parts) > 1 and parts[1].lstrip("-").isdigit():
         return int(parts[1])
@@ -500,7 +516,7 @@ async def set_access(user_id: int, allow: bool) -> str:
         else:
             await bot.send_message(user_id, "⛔ Siz bloklandingiz.", reply_markup=types.ReplyKeyboardRemove())
     except Exception:
-        pass  # foydalanuvchi botni to'xtatgan bo'lishi mumkin
+        pass
     return ("✅ Ruxsat berildi: " if allow else "⛔ Bloklandi: ") + user_label(user_id)
 
 
@@ -565,48 +581,90 @@ async def mode_handler(message: types.Message):
     await message.answer(f"Rejim o'zgardi: {parts[1]}")
 
 
+# --- TILLAR ---
+# kod: (tugma nomi, AI uchun til nomi, "Savollar", "Javoblar", "harf")
+LANGS = {
+    "uz": ("🇺🇿 O'zbekcha", "o'zbek tilida (lotin yozuvida)", "Savollar", "Javoblar", "harf"),
+    "uzk": ("🇺🇿 Ўзбекча", "o'zbek tilida (kirill yozuvida)", "Саволлар", "Жавоблар", "ҳарф"),
+    "ru": ("🇷🇺 Русский", "rus tilida", "Вопросы", "Ответы", "букв"),
+    "en": ("🇬🇧 English", "ingliz tilida", "Questions", "Answers", "letters"),
+    "kk": ("🇰🇿 Қазақша", "qozoq tilida", "Сұрақтар", "Жауаптар", "әріп"),
+    "ky": ("🇰🇬 Кыргызча", "qirg'iz tilida", "Суроолор", "Жооптар", "тамга"),
+    "tg": ("🇹🇯 Тоҷикӣ", "tojik tilida (kirill yozuvida)", "Саволҳо", "Ҷавобҳо", "ҳарф"),
+    "tk": ("🇹🇲 Türkmençe", "turkman tilida (lotin yozuvida)", "Soraglar", "Jogaplar", "harp"),
+    "tr": ("🇹🇷 Türkçe", "turk tilida", "Sorular", "Cevaplar", "harf"),
+    "de": ("🇩🇪 Deutsch", "nemis tilida", "Fragen", "Antworten", "Buchstaben"),
+    "fr": ("🇫🇷 Français", "fransuz tilida", "Questions", "Réponses", "lettres"),
+    "es": ("🇪🇸 Español", "ispan tilida", "Preguntas", "Respuestas", "letras"),
+    "it": ("🇮🇹 Italiano", "italyan tilida", "Domande", "Risposte", "lettere"),
+}
+
+
+def lang_keyboard() -> types.InlineKeyboardMarkup:
+    rows, row = [], []
+    for code, v in LANGS.items():
+        row.append(types.InlineKeyboardButton(text=v[0], callback_data=f"lng:{code}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([types.InlineKeyboardButton(text="✖️ Bekor qilish", callback_data="lng:cancel")])
+    return types.InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+LANG_KB = lang_keyboard()
+
+
+def format_rules(lang: str, plain: bool = False) -> str:
+    ai = LANGS[lang][1]
+    if plain:
+        return f"Javobni faqat {ai} yoz."
+    return (
+        f"Javobni faqat {ai} yoz; bo'lim sarlavhalarini ham shu tilga tarjima qil. "
+        "Markdown ishlat: bo'lim sarlavhalari \"## \" bilan, ro'yxat bandlari \"- \" bilan boshlansin. "
+        "Jadval, emoji va kirish so'zlari ishlatma, oxirida qo'shimcha savol yoki taklif yozma."
+    )
+
+
+def build_crossword(text: str, lang: str) -> str:
+    """AI bergan 'SO'Z | ta'rif' qatorlaridan savollar va javoblar ro'yxatini tuzadi (harf soni aniq hisoblanadi)."""
+    _, _, h_q, h_a, h_l = LANGS[lang]
+    items = []
+    for line in text.splitlines():
+        if "|" not in line:
+            continue
+        word, clue = line.split("|", 1)
+        word = re.sub(r"^[\s\-•*\d.)]+", "", word)
+        word = re.sub(r"[^\w]", "", word, flags=re.UNICODE).upper()
+        clue = clue.strip()
+        if word and clue:
+            items.append((word, clue))
+    if len(items) < 5:
+        raise RuntimeError("Krossvord uchun yetarli so'z olinmadi")
+    out = [f"## {h_q}"]
+    out += [f"{i}. {c} ({len(w)} {h_l})" for i, (w, c) in enumerate(items, 1)]
+    out += ["", f"## {h_a}"]
+    out += [f"{i}. {w}" for i, (w, _) in enumerate(items, 1)]
+    return "\n".join(out)
+
+
 # --- MENYU ---
-BTN_NAZORAT = "📝 Nazorat ishi"
-BTN_SLAYD = "🎞 Slayd"
-BTN_REFERAT = "📚 Referat"
 BTN_STOP = "✖️ Bekor qilish"
-# Eski tugma nomlari (Telegram ularni foydalanuvchida bir muddat saqlab turadi)
+BTN_TOOLS = "🛠 PDF / ZIP (bepul)"
+BTN_HISOB = "💰 Hisobim"
+BTN_REFERAL = "👥 Referal"
 BTN_ALIASES = {
-    "📊 Slayd (Gamma)": BTN_SLAYD,
-    "📚 Referat / Mustaqil ish": BTN_REFERAT,
+    "📊 Slayd (Gamma)": "🎞 Slayd",
+    "📚 Referat / Mustaqil ish": "📚 Referat",
     "🛑 To'xtatish": BTN_STOP,
 }
 
-MAIN_MENU = types.ReplyKeyboardMarkup(
-    keyboard=[
-        [types.KeyboardButton(text=BTN_NAZORAT)],
-        [types.KeyboardButton(text=BTN_SLAYD), types.KeyboardButton(text=BTN_REFERAT)],
-        [types.KeyboardButton(text=BTN_STOP)],
-    ],
-    resize_keyboard=True,
-    is_persistent=True,
-    input_field_placeholder="Bo'limni tanlang 👇",
-)
-
-
-class Task(StatesGroup):
-    topic = State()
-    fmt = State()
-
-
-FORMAT_RULES = (
-    "Javobni faqat o'zbek tilida (lotin yozuvida) yoz. Markdown ishlat: bo'lim sarlavhalari \"## \" bilan, "
-    "ro'yxat bandlari \"- \" bilan boshlansin. Jadval, emoji va kirish so'zlari (\"Mana\", \"Albatta\") ishlatma, "
-    "oxirida qo'shimcha savol yoki taklif yozma."
-)
-
 TASKS = {
-    BTN_NAZORAT: {
-        "name": "Nazorat ishi",
-        "icon": "📝",
+    "📝 Nazorat ishi": {
+        "id": "nazorat", "name": "Nazorat ishi", "icon": "📝",
         "about": "10 ta test, 3 ta ochiq savol va javoblar bilan",
-        "example": "Kvadrat tenglamalar",
-        "max_tokens": 6000,
+        "example": "Kvadrat tenglamalar", "max_tokens": 6000,
         "prompt": (
             "Quyidagi mavzu bo'yicha nazorat ishi tayyorla: \"{topic}\".\n"
             "Tuzilishi: \"## Test savollari\" bo'limida 10 ta test savoli (har birida A), B), C), D) variantlari alohida qatorda); "
@@ -614,82 +672,683 @@ TASKS = {
             "\"## Javoblar\" bo'limida test javoblari va ochiq savollarning qisqa, bosqichma-bosqich yechimlari.\n"
         ),
     },
-    BTN_SLAYD: {
-        "name": "Slayd",
-        "icon": "🎞",
+    "🎞 Slayd": {
+        "id": "slayd", "name": "Slayd", "icon": "🎞",
         "about": "8-10 ta slayd, har biri alohida sahifada",
-        "example": "Quyosh sistemasi sayyoralari",
-        "slides": True,
-        "max_tokens": 4000,
+        "example": "Quyosh sistemasi sayyoralari", "slides": True, "max_tokens": 4000,
         "prompt": (
             "Quyidagi mavzu bo'yicha taqdimot slaydlari matnini tayyorla: \"{topic}\".\n"
             "8-10 ta slayd. Har bir slayd \"## Slayd N: sarlavha\" qatori bilan boshlansin, so'ng 3-5 ta qisqa band (\"- \" bilan). "
             "Birinchi slayd reja, oxirgisi xulosa bo'lsin. Slaydlar orasiga \"---\" qatorini qo'y.\n"
         ),
     },
-    BTN_REFERAT: {
-        "name": "Referat",
-        "icon": "📚",
+    "📚 Referat": {
+        "id": "referat", "name": "Referat", "icon": "📚",
         "about": "Reja, kirish, asosiy qism, xulosa va adabiyotlar",
-        "example": "Amir Temur davlati",
-        "max_tokens": 8000,
+        "example": "Amir Temur davlati", "max_tokens": 8000,
         "prompt": (
-            "Quyidagi mavzu bo'yicha referat (mustaqil ish) yoz: \"{topic}\".\n"
+            "Quyidagi mavzu bo'yicha referat yoz: \"{topic}\".\n"
             "Bo'limlar: \"## Reja\", \"## Kirish\", 3-4 ta asosiy bo'lim (har biri bir necha to'liq abzats), "
             "\"## Xulosa\", \"## Foydalanilgan adabiyotlar\" (faqat mavjudligi aniq ma'lum manbalar). "
             "Ilmiy uslubda, taxminan 1500-2000 so'z.\n"
         ),
     },
+    "🎓 Kurs ishi": {
+        "id": "kurs", "name": "Kurs ishi", "icon": "🎓",
+        "about": "Mundarija, kirish, 2 bob, xulosa va adabiyotlar",
+        "example": "Raqamli iqtisodiyotning rivojlanishi", "max_tokens": 12000,
+        "prompt": (
+            "Quyidagi mavzu bo'yicha kurs ishi matnini yoz: \"{topic}\".\n"
+            "Bo'limlar: \"## Mundarija\", \"## Kirish\" (mavzuning dolzarbligi, maqsad va vazifalar, ob'ekt va predmet, usullar), "
+            "\"## I bob. Nazariy asoslar\" (3 ta paragraf), \"## II bob. Amaliy tahlil\" (3 ta paragraf), "
+            "\"## Xulosa va takliflar\", \"## Foydalanilgan adabiyotlar\" (faqat mavjudligi aniq ma'lum manbalar). "
+            "Ilmiy uslubda, taxminan 3500-4500 so'z.\n"
+        ),
+    },
+    "✍️ Essey": {
+        "id": "essey", "name": "Essey", "icon": "✍️",
+        "about": "Erkin fikr, dalillar va shaxsiy xulosa",
+        "example": "Texnologiya va inson kelajagi", "max_tokens": 3000,
+        "prompt": (
+            "Quyidagi mavzu bo'yicha essey yoz: \"{topic}\".\n"
+            "Sarlavha (\"## \" bilan), qisqa kirish, 3 ta fikr yoki dalil (har biri alohida abzats, misol bilan), "
+            "shaxsiy xulosa. 400-600 so'z, erkin va jonli uslubda.\n"
+        ),
+    },
+    "📖 Glossariy": {
+        "id": "glossariy", "name": "Glossariy", "icon": "📖",
+        "about": "30 ta atama va ularning izohi",
+        "example": "Marketing asoslari", "max_tokens": 4000,
+        "prompt": (
+            "Quyidagi mavzu bo'yicha glossariy tuz: \"{topic}\".\n"
+            "\"## Glossariy\" sarlavhasi ostida 30 ta atama alifbo tartibida. Har biri \"- Atama: izoh\" ko'rinishida, "
+            "izoh 1-2 gap bo'lsin.\n"
+        ),
+    },
+    "✅ Test": {
+        "id": "test", "name": "Test", "icon": "✅",
+        "about": "30 ta test savoli va javoblar kaliti",
+        "example": "Jahon tarixi", "max_tokens": 6000,
+        "prompt": (
+            "Quyidagi mavzu bo'yicha 30 ta test savoli tuz: \"{topic}\".\n"
+            "\"## Test savollari\" bo'limida har bir savol raqamlangan, A), B), C), D) variantlari alohida qatorda, bitta to'g'ri javob. "
+            "Oxirida \"## Javoblar kaliti\" bo'limida javoblar (masalan: 1-A, 2-C).\n"
+        ),
+    },
+    "📰 Maqola": {
+        "id": "maqola", "name": "Maqola", "icon": "📰",
+        "about": "Annotatsiya, kalit so'zlar va asosiy matn",
+        "example": "Sun'iy intellektning ta'limdagi o'rni", "max_tokens": 5000,
+        "prompt": (
+            "Quyidagi mavzu bo'yicha ilmiy-ommabop maqola yoz: \"{topic}\".\n"
+            "Tuzilishi: sarlavha (\"## \" bilan), \"## Annotatsiya\" (3-4 gap), \"## Kalit so'zlar\" (5-7 ta), \"## Kirish\", "
+            "\"## Asosiy qism\" (bir necha abzats), \"## Xulosa\", \"## Adabiyotlar\" (faqat mavjudligi aniq ma'lum manbalar). "
+            "700-1000 so'z.\n"
+        ),
+    },
+    "🖋 Insho": {
+        "id": "insho", "name": "Insho", "icon": "🖋",
+        "about": "Kirish, asosiy qism va xulosa",
+        "example": "Vatan tuyg'usi", "max_tokens": 3000,
+        "prompt": (
+            "Quyidagi mavzu bo'yicha insho yoz: \"{topic}\".\n"
+            "Sarlavha (\"## \" bilan), kirish, asosiy qism (2-3 abzats), xulosa. 300-500 so'z, ravon badiiy-publitsistik uslubda.\n"
+        ),
+    },
+    "📑 Tezis": {
+        "id": "tezis", "name": "Tezis", "icon": "📑",
+        "about": "Konferensiya tezisi: annotatsiya va matn",
+        "example": "Yoshlar orasida kitobxonlik madaniyati", "max_tokens": 3000,
+        "prompt": (
+            "Quyidagi mavzu bo'yicha ilmiy anjuman tezisini yoz: \"{topic}\".\n"
+            "Tuzilishi: sarlavha (\"## \" bilan), \"## Annotatsiya\" (3-4 gap), \"## Kalit so'zlar\" (4-6 ta), "
+            "\"## Matn\" (250-400 so'z), \"## Adabiyotlar\" (3-5 ta, faqat mavjudligi aniq ma'lum manbalar).\n"
+        ),
+    },
+    "🧩 Krossvord": {
+        "id": "krossvord", "name": "Krossvord", "icon": "🧩",
+        "about": "15 ta savol va javoblar (harf soni bilan)", "plain": True, "crossword": True,
+        "example": "Kimyo elementlari", "max_tokens": 2500,
+        "prompt": (
+            "Quyidagi mavzu bo'yicha krossvord uchun 15 ta so'z va ta'rif tuz: \"{topic}\".\n"
+            "Har bir qatorda faqat bitta yozuv: SO'Z | ta'rif. So'z bitta so'zdan iborat, faqat harflar bo'lsin. "
+            "Boshqa hech narsa (raqam, sarlavha, izoh) yozma.\n"
+        ),
+    },
+    "📘 Mustaqil ish": {
+        "id": "mustaqil", "name": "Mustaqil ish", "icon": "📘",
+        "about": "Reja, kirish, asosiy qism, xulosa va adabiyotlar",
+        "example": "Fotosintez jarayoni", "max_tokens": 5000,
+        "prompt": (
+            "Quyidagi mavzu bo'yicha mustaqil ish yoz: \"{topic}\".\n"
+            "Bo'limlar: \"## Reja\", \"## Kirish\", 2-3 ta asosiy bo'lim, \"## Xulosa\", "
+            "\"## Foydalanilgan adabiyotlar\" (faqat mavjudligi aniq ma'lum manbalar). 800-1200 so'z.\n"
+        ),
+    },
 }
+TASK_ALIAS_KEYS = {k for k, v in BTN_ALIASES.items() if v in TASKS}
+STOP_KEYS = {BTN_STOP} | {k for k, v in BTN_ALIASES.items() if v == BTN_STOP}
+MENU_TEXTS = set(TASKS) | TASK_ALIAS_KEYS | STOP_KEYS | {BTN_TOOLS, BTN_HISOB, BTN_REFERAL}
 
+
+def build_menu() -> types.ReplyKeyboardMarkup:
+    names = list(TASKS)
+    rows = [[types.KeyboardButton(text=n) for n in names[i:i + 2]] for i in range(0, len(names), 2)]
+    rows.append([types.KeyboardButton(text=BTN_TOOLS)])
+    rows.append([types.KeyboardButton(text=BTN_HISOB), types.KeyboardButton(text=BTN_REFERAL)])
+    rows.append([types.KeyboardButton(text=BTN_STOP)])
+    return types.ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, is_persistent=True,
+                                     input_field_placeholder="Bo'limni tanlang 👇")
+
+
+MAIN_MENU = build_menu()
 MENU_HINT = "Pastdagi menyudan bo'limni tanlang 👇"
 E = html.escape
 
 
+class Task(StatesGroup):
+    topic = State()
+    lang = State()
+    fmt = State()
+
+
+class Tool(StatesGroup):
+    pdf = State()
+    zip = State()
+
+
+class Wd(StatesGroup):
+    card = State()
+
+
+class Topup(StatesGroup):
+    amount = State()
+    chek = State()
+
+
+class AdminPrice(StatesGroup):
+    value = State()
+
+
+_busy = set()
+_bot_username = None
+
+
+async def bot_username() -> str:
+    global _bot_username
+    if _bot_username is None:
+        _bot_username = (await bot.me()).username
+    return _bot_username
+
+
+async def prices_text() -> str:
+    pr = await db.all_prices()
+    lines = [f"{t['icon']} {t['name']}: {money(pr.get(t['id'], 0))} so'm" for t in TASKS.values()]
+    return "💲 <b>Narxlar</b>\n\n" + "\n".join(lines) + "\n\n🛠 PDF va ZIP vositalari: <b>bepul</b>"
+
+
+# --- START, BEKOR ---
 @dp.message(Command("start"))
 async def start_handler(message: types.Message, state: FSMContext):
     await state.clear()
     name = E(message.from_user.first_name or "")
     await message.answer(
         f"👋 <b>Assalomu alaykum{', ' + name if name else ''}!</b>\n\n"
-        "Sizga quyidagi turdagi vazifalarda yordam bera olaman:\n\n"
-        "📝 <b>Nazorat ishi</b>: test, savollar va javoblar\n"
-        "🎞 <b>Slayd</b>: taqdimot uchun slaydlar\n"
-        "📚 <b>Referat</b>: mustaqil ish to'liq matni\n\n"
+        "Ziyokor talaba boti: <b>13 xil tilda</b> quyidagilarni tayyorlayman:\n"
+        "kurs ishi, essey, glossariy, test, maqola, insho, tezis, krossvord, mustaqil ish, referat, slayd, nazorat ishi.\n\n"
+        "💳 Hisobni karta orqali to'ldirasiz, admin tasdiqlagach balansga qo'shiladi\n"
+        "🛠 Rasmlarni PDF qilish va ZIP qilish: <b>mutlaqo bepul</b>\n"
+        "👥 Do'stlaringizni taklif qiling: ular tayyorlagan har bir ish uchun sizga pul tushadi\n\n"
         "<b>Qanday ishlaydi?</b>\n"
         "<code>1</code> Bo'limni tanlang\n"
         "<code>2</code> Mavzuni yozing\n"
-        "<code>3</code> Ko'rinishni tanlang: PDF, rasm yoki matn\n\n"
+        "<code>3</code> Tilni tanlang\n"
+        "<code>4</code> Ko'rinishni tanlang: PDF, rasm yoki matn\n\n"
         "<i>Boshlash uchun pastdagi tugmani bosing</i> 👇",
         parse_mode="HTML",
         reply_markup=MAIN_MENU,
     )
 
 
-@dp.message(F.text.in_({BTN_STOP} | {k for k, v in BTN_ALIASES.items() if v == BTN_STOP}))
+@dp.message(F.text.in_(STOP_KEYS))
 @dp.message(Command("cancel"))
 async def stop_handler(message: types.Message, state: FSMContext):
     await state.clear()
     await message.answer("✖️ Bekor qilindi.\n" + MENU_HINT, reply_markup=MAIN_MENU)
 
 
-@dp.message(F.text.in_(set(TASKS) | {k for k, v in BTN_ALIASES.items() if v in TASKS}))
+# --- HISOB, TO'LOV, REFERAL, YECHISH ---
+@dp.message(F.text == BTN_HISOB)
+@dp.message(Command("hisob"))
+async def account_handler(message: types.Message, state: FSMContext):
+    await state.clear()
+    acc = await db.get_account(message.from_user.id)
+    balance, bonus = (acc["balance"], acc["bonus"]) if acc else (0, 0)
+    kb = types.InlineKeyboardMarkup(inline_keyboard=[
+        [types.InlineKeyboardButton(text="➕ Hisobni to'ldirish", callback_data="topup")],
+        [types.InlineKeyboardButton(text="💲 Narxlar", callback_data="prices"),
+         types.InlineKeyboardButton(text="💸 Bonusni yechish", callback_data="wd")],
+    ])
+    await message.answer(
+        f"💰 <b>Hisobingiz</b>\n\n"
+        f"Asosiy balans: <b>{money(balance)}</b> so'm\n"
+        f"Referal bonusi: <b>{money(bonus)}</b> so'm\n"
+        f"Jami ishlatish mumkin: <b>{money(balance + bonus)}</b> so'm",
+        parse_mode="HTML", reply_markup=kb,
+    )
+
+
+@dp.callback_query(F.data == "prices")
+async def prices_cb(call: types.CallbackQuery):
+    await call.answer()
+    await call.message.answer(await prices_text(), parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "topup")
+async def topup_cb(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.set_state(Topup.amount)
+    await call.message.answer(
+        "➕ <b>Hisobni to'ldirish</b>\n\n"
+        f"Qancha summa o'tkazmoqchisiz? Summani raqam bilan yozing (kamida {money(db.MIN_TOPUP)} so'm).",
+        parse_mode="HTML")
+
+
+@dp.message(StateFilter(Topup.amount), F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_TEXTS))
+async def topup_amount(message: types.Message, state: FSMContext):
+    digits = re.sub(r"\D", "", message.text)
+    if not digits or not (db.MIN_TOPUP <= int(digits) <= 50_000_000):
+        return await message.answer(f"⚠️ Summani raqam bilan yozing (kamida {money(db.MIN_TOPUP)} so'm).")
+    amount = int(digits)
+    pid = await db.new_topup(message.from_user.id, amount)
+    await state.update_data(pid=pid)
+    await state.set_state(Topup.chek)
+    card = await db.get_setting("card") or "Karta raqami hali kiritilmagan. Admin bilan bog'laning."
+    await message.answer(
+        f"💳 <b>{money(amount)} so'm</b> o'tkazing:\n\n{E(card)}\n\n"
+        "O'tkazgach, to'lov chekining rasmini (skrinshot) shu yerga yuboring. "
+        "Admin tasdiqlagach, hisobingiz to'ldiriladi.",
+        parse_mode="HTML")
+
+
+@dp.message(StateFilter(Topup.chek), F.photo | F.document)
+async def topup_chek(message: types.Message, state: FSMContext):
+    pid = (await state.get_data()).get("pid")
+    fid = message.photo[-1].file_id if message.photo else message.document.file_id
+    ok = pid and await db.attach_chek(pid, message.from_user.id, fid)
+    await state.clear()
+    if not ok:
+        return await message.answer("Bu to'lov so'rovi eskirgan. Qaytadan boshlang.", reply_markup=MAIN_MENU)
+    await message.answer("✅ Chek yuborildi. Admin tasdiqlagach, hisobingiz to'ldiriladi va sizga xabar keladi.",
+                         reply_markup=MAIN_MENU)
+    row = await db.pool.fetchrow("SELECT amount FROM payments WHERE id=$1", pid)
+    kb = types.InlineKeyboardMarkup(inline_keyboard=[[
+        types.InlineKeyboardButton(text="✅ Tasdiqlash", callback_data=f"tp:ok:{pid}"),
+        types.InlineKeyboardButton(text="❌ Rad etish", callback_data=f"tp:no:{pid}"),
+    ]])
+    caption = f"💳 To'lov #{pid}\n{user_label(message.from_user.id)}\nSumma: {money(row['amount'])} so'm"
+    for admin_id in ADMIN_IDS:
+        try:
+            if message.photo:
+                await bot.send_photo(admin_id, fid, caption=caption, reply_markup=kb)
+            else:
+                await bot.send_document(admin_id, fid, caption=caption, reply_markup=kb)
+        except Exception as e:
+            logging.warning("Chek adminga yuborilmadi: %s", e)
+
+
+@dp.message(StateFilter(Topup.chek), ~F.text.startswith("/"), ~F.text.in_(MENU_TEXTS))
+async def topup_chek_reminder(message: types.Message):
+    await message.answer("📸 Chek rasmini (skrinshot) yuboring yoki \"✖️ Bekor qilish\" ni bosing.")
+
+
+@dp.callback_query(F.data.startswith("tp:"))
+async def topup_resolve(call: types.CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return await call.answer("Faqat admin uchun", show_alert=True)
+    _, act, pid = call.data.split(":")
+    res = await db.resolve_topup(int(pid), act == "ok")
+    if not res:
+        return await call.answer("Bu to'lov allaqachon hal qilingan", show_alert=True)
+    uid, amount, bal = res
+    await call.answer("Bajarildi")
+    ok = act == "ok"
+    verdict = f"✅ Tasdiqlandi (balans: {money(bal)} so'm)" if ok else "❌ Rad etildi"
+    try:
+        await call.message.edit_caption(caption=f"{call.message.caption}\n\n{verdict}", reply_markup=None)
+    except Exception:
+        pass
+    try:
+        if ok:
+            await bot.send_message(uid, f"✅ To'lov tasdiqlandi: +{money(amount)} so'm\nAsosiy balans: {money(bal)} so'm")
+        else:
+            await bot.send_message(uid, f"❌ {money(amount)} so'mlik to'lovingiz tasdiqlanmadi. Savol bo'lsa admin bilan bog'laning.")
+    except Exception:
+        pass
+
+
+@dp.message(F.text == BTN_REFERAL)
+@dp.message(Command("referal"))
+async def referral_handler(message: types.Message, state: FSMContext):
+    await state.clear()
+    uid = message.from_user.id
+    acc = await db.get_account(uid)
+    count = await db.referral_count(uid)
+    link = f"https://t.me/{await bot_username()}?start=ref_{uid}"
+    await message.answer(
+        "👥 <b>Referal dasturi</b>\n\n"
+        f"Sizning havolangiz:\n<code>{link}</code>\n\n"
+        f"Siz orqali qo'shilgan obunachi tayyorlagan har bir ish uchun sizga <b>{db.REF_PERCENT}%</b> tushadi.\n\n"
+        f"👤 Taklif qilinganlar: <b>{count}</b>\n"
+        f"💵 Jami ishlagan: <b>{money(acc['ref_earned'] if acc else 0)}</b> so'm\n"
+        f"🎁 Hozirgi bonus: <b>{money(acc['bonus'] if acc else 0)}</b> so'm\n\n"
+        f"Bonusni ish buyurtma qilishga ishlatish yoki {money(db.MIN_WITHDRAW)} so'mdan boshlab yechib olish mumkin.",
+        parse_mode="HTML", reply_markup=MAIN_MENU,
+    )
+
+
+@dp.callback_query(F.data == "wd")
+async def withdraw_start(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    acc = await db.get_account(call.from_user.id)
+    bonus = acc["bonus"] if acc else 0
+    if bonus < db.MIN_WITHDRAW:
+        return await call.message.answer(
+            f"Yechish uchun bonus kamida {money(db.MIN_WITHDRAW)} so'm bo'lishi kerak. Hozir: {money(bonus)} so'm.")
+    await state.set_state(Wd.card)
+    await call.message.answer(f"💸 {money(bonus)} so'm yechiladi.\nKarta raqamingizni yuboring (16 xona):")
+
+
+@dp.message(StateFilter(Wd.card), F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_TEXTS))
+async def withdraw_card(message: types.Message, state: FSMContext):
+    card = re.sub(r"\D", "", message.text)
+    if len(card) != 16:
+        return await message.answer("⚠️ Karta raqami 16 ta raqamdan iborat bo'lishi kerak.")
+    res = await db.request_withdraw(message.from_user.id, card)
+    await state.clear()
+    if not res:
+        return await message.answer("Bonus yetarli emas.", reply_markup=MAIN_MENU)
+    wid, amount = res
+    await message.answer(f"✅ So'rov #{wid} yuborildi ({money(amount)} so'm). Admin tasdiqlagach, kartaga o'tkaziladi.",
+                         reply_markup=MAIN_MENU)
+    kb = types.InlineKeyboardMarkup(inline_keyboard=[[
+        types.InlineKeyboardButton(text="✅ To'landi", callback_data=f"wdr:ok:{wid}"),
+        types.InlineKeyboardButton(text="❌ Rad etish", callback_data=f"wdr:no:{wid}"),
+    ]])
+    await notify_admins(f"💸 Yechish so'rovi #{wid}\n{user_label(message.from_user.id)}\n"
+                        f"Summa: {money(amount)} so'm\nKarta: {card}", markup=kb)
+
+
+@dp.callback_query(F.data.startswith("wdr:"))
+async def withdraw_resolve(call: types.CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return await call.answer("Faqat admin uchun", show_alert=True)
+    _, act, wid = call.data.split(":")
+    row = await db.resolve_withdraw(int(wid), act == "ok")
+    if not row:
+        return await call.answer("Bu so'rov allaqachon hal qilingan", show_alert=True)
+    await call.answer("Bajarildi")
+    ok = act == "ok"
+    try:
+        verdict = "✅ To'landi" if ok else "❌ Rad etildi (bonus qaytarildi)"
+        await call.message.edit_text(f"{call.message.text}\n\n{verdict}")
+    except Exception:
+        pass
+    try:
+        await bot.send_message(row["uid"], (f"✅ {money(row['amount'])} so'm kartangizga o'tkazildi." if ok else
+                                            f"❌ Yechish so'rovi rad etildi, {money(row['amount'])} so'm bonusingizga qaytarildi."))
+    except Exception:
+        pass
+
+
+# --- ADMIN: statistika, narx, pul ---
+@dp.message(Command("stat"))
+async def stat_handler(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return await message.answer("Bu buyruq faqat admin uchun.")
+    s = await db.stats()
+    await message.answer(
+        "📊 Statistika\n\n"
+        f"👤 Hisoblar: {s['users']}\n"
+        f"📄 Buyurtmalar: {s['orders']} (24 soatda: {s['orders_today']})\n"
+        f"💵 Buyurtmalar summasi: {money(s['revenue'])} so'm\n"
+        f"💳 To'ldirilgan: {money(s['topups'])} so'm (tasdiq kutayotgan: {s['topup_pending']})\n"
+        f"👥 Referal bonuslari: {money(s['ref_total'])} so'm\n"
+        f"💸 Yechilgan: {money(s['wd_paid'])} so'm, kutayotgan so'rovlar: {s['wd_pending']}"
+    )
+
+
+async def price_panel():
+    pr = await db.all_prices()
+    rows = [[types.InlineKeyboardButton(text=f"{t['icon']} {t['name']}: {money(pr.get(t['id'], 0))} so'm",
+                                        callback_data=f"np:{t['id']}")] for t in TASKS.values()]
+    return types.InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.message(Command("narx"))
+async def price_handler(message: types.Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return await message.answer("Bu buyruq faqat admin uchun.")
+    await state.clear()
+    parts = message.text.split()
+    ids = {t["id"]: t["name"] for t in TASKS.values()}
+    if len(parts) == 3 and parts[1] in ids and parts[2].isdigit():
+        await db.set_price(parts[1], int(parts[2]))
+        return await message.answer(f"✅ {ids[parts[1]]}: {money(int(parts[2]))} so'm")
+    await message.answer("💲 Narxini o'zgartirish uchun vazifani tanlang:", reply_markup=await price_panel())
+
+
+@dp.callback_query(F.data.startswith("np:"))
+async def price_pick(call: types.CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return await call.answer("Faqat admin uchun", show_alert=True)
+    tur = call.data.split(":", 1)[1]
+    task = next((t for t in TASKS.values() if t["id"] == tur), None)
+    if not task:
+        return await call.answer("Topilmadi", show_alert=True)
+    await call.answer()
+    await state.set_state(AdminPrice.value)
+    await state.update_data(tur=tur)
+    await call.message.answer(f"{task['icon']} {task['name']} uchun yangi narxni yozing (so'mda, masalan 8000).\nBekor qilish: /cancel")
+
+
+@dp.message(StateFilter(AdminPrice.value), F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_TEXTS))
+async def price_value(message: types.Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return await state.clear()
+    digits = re.sub(r"\D", "", message.text)
+    if not digits or int(digits) > 100_000_000:
+        return await message.answer("⚠️ Narxni raqam bilan yozing (masalan 8000) yoki /cancel.")
+    tur = (await state.get_data()).get("tur")
+    await db.set_price(tur, int(digits))
+    await state.clear()
+    await message.answer(f"✅ Narx o'zgartirildi: {money(int(digits))} so'm", reply_markup=MAIN_MENU)
+    await message.answer("💲 Boshqa vazifa narxini o'zgartirish:", reply_markup=await price_panel())
+
+
+async def route_panel():
+    routes = await db.all_routes()
+    names = {"groq": "Groq", "openrouter": "OpenRouter"}
+    rows = [[types.InlineKeyboardButton(text=f"{t['icon']} {t['name']}: {names.get(routes.get(t['id']), 'OpenRouter')}",
+                                        callback_data=f"ai:{t['id']}")] for t in TASKS.values()]
+    return types.InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.message(Command("ai"))
+async def route_handler(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return await message.answer("Bu buyruq faqat admin uchun.")
+    await message.answer(
+        "🤖 Har bir vazifa qaysi AI orqali tayyorlanishini tanlang. Tugmani bossangiz, Groq va OpenRouter almashadi.\n"
+        "Tanlangani ishlamasa, ikkinchisi zaxira sifatida avtomatik ishlaydi.",
+        reply_markup=await route_panel())
+
+
+@dp.callback_query(F.data.startswith("ai:"))
+async def route_toggle(call: types.CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return await call.answer("Faqat admin uchun", show_alert=True)
+    tur = call.data.split(":", 1)[1]
+    if not any(t["id"] == tur for t in TASKS.values()):
+        return await call.answer("Topilmadi", show_alert=True)
+    new = "openrouter" if await db.get_route(tur) == "groq" else "groq"
+    await db.set_route(tur, new)
+    await call.answer(f"Endi: {'Groq' if new == 'groq' else 'OpenRouter'}")
+    try:
+        await call.message.edit_reply_markup(reply_markup=await route_panel())
+    except Exception:
+        pass
+
+
+@dp.message(Command("karta"))
+async def card_handler(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return await message.answer("Bu buyruq faqat admin uchun.")
+    parts = message.text.split(None, 1)
+    if len(parts) < 2:
+        cur = await db.get_setting("card")
+        return await message.answer(f"Hozirgi to'lov ma'lumoti:\n{cur or 'kiritilmagan'}\n\n"
+                                    "O'zgartirish: /karta 8600 1234 5678 9012, Ism Familiya")
+    await db.set_setting("card", parts[1].strip()[:300])
+    await message.answer("✅ Saqlandi. Foydalanuvchilar to'lov paytida shuni ko'radi.")
+
+
+@dp.message(Command("pul"))
+async def add_money_handler(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return await message.answer("Bu buyruq faqat admin uchun.")
+    parts = message.text.split()
+    if len(parts) != 3 or not parts[1].lstrip("-").isdigit() or not parts[2].lstrip("-").isdigit():
+        return await message.answer("Foydalanish: /pul <ID> <summa>")
+    uid, amount = int(parts[1]), int(parts[2])
+    bal = await db.credit(uid, amount)
+    await message.answer(f"✅ {uid} hisobiga {money(amount)} so'm qo'shildi. Balans: {money(bal)}")
+    try:
+        await bot.send_message(uid, f"💰 Hisobingiz {money(amount)} so'mga to'ldirildi. Balans: {money(bal)} so'm")
+    except Exception:
+        pass
+
+
+# --- BEPUL VOSITALAR: rasmlarni PDF qilish, ZIP qilish ---
+MAX_FILES = 20
+MAX_FILE = 20 * 1024 * 1024    # Telegram bot yuklab olish chegarasi
+MAX_TOTAL = 45 * 1024 * 1024
+_tool_locks = {}
+TOOL_KB = types.InlineKeyboardMarkup(inline_keyboard=[[
+    types.InlineKeyboardButton(text="✅ Tayyor", callback_data="tl:done"),
+    types.InlineKeyboardButton(text="✖️ Bekor", callback_data="tl:cancel"),
+]])
+
+
+@dp.message(F.text == BTN_TOOLS)
+async def tools_menu(message: types.Message, state: FSMContext):
+    await state.clear()
+    kb = types.InlineKeyboardMarkup(inline_keyboard=[
+        [types.InlineKeyboardButton(text="🖼 Rasmlarni PDF qilish", callback_data="tool:pdf")],
+        [types.InlineKeyboardButton(text="🗜 Fayllarni ZIP qilish", callback_data="tool:zip")],
+    ])
+    await message.answer("🛠 <b>Bepul vositalar</b>\nNimani qilamiz?", parse_mode="HTML", reply_markup=kb)
+
+
+@dp.callback_query(F.data.startswith("tool:"))
+async def tool_select(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    kind = call.data.split(":", 1)[1]
+    await state.set_state(Tool.pdf if kind == "pdf" else Tool.zip)
+    await state.update_data(files=[], last_group=None)
+    what = "rasmlarni (bir nechta bo'lishi mumkin)" if kind == "pdf" else "fayllarni"
+    await call.message.answer(f"Menga {what} yuboring. Tugagach \"✅ Tayyor\" tugmasini bosing.\n"
+                              f"Eng ko'pi {MAX_FILES} ta fayl, har biri 20 MB gacha.", reply_markup=TOOL_KB)
+
+
+@dp.message(StateFilter(Tool.pdf, Tool.zip), F.photo | F.document)
+async def tool_file(message: types.Message, state: FSMContext):
+    is_pdf = await state.get_state() == Tool.pdf.state
+    if message.photo:
+        ph = message.photo[-1]
+        fid, size, name = ph.file_id, ph.file_size or 0, f"rasm_{message.message_id}.jpg"
+    else:
+        d = message.document
+        fid, size, name = d.file_id, d.file_size or 0, d.file_name or f"fayl_{message.message_id}"
+        if is_pdf and not (d.mime_type or "").startswith("image/"):
+            return await message.answer("⚠️ PDF uchun faqat rasm yuboring.")
+    if size > MAX_FILE:
+        return await message.answer("⚠️ Fayl 20 MB dan katta, uni qabul qila olmayman.")
+    uid = message.from_user.id
+    lock = _tool_locks.setdefault(uid, asyncio.Lock())
+    async with lock:
+        data = await state.get_data()
+        files = data.get("files", [])
+        if len(files) >= MAX_FILES:
+            return await message.answer(f"⚠️ Eng ko'pi {MAX_FILES} ta fayl. \"✅ Tayyor\" tugmasini bosing.", reply_markup=TOOL_KB)
+        if sum(f["size"] for f in files) + size > MAX_TOTAL:
+            return await message.answer("⚠️ Umumiy hajm juda katta. \"✅ Tayyor\" tugmasini bosing.", reply_markup=TOOL_KB)
+        files.append({"id": fid, "name": name, "size": size})
+        gid = message.media_group_id
+        notify = gid is None or gid != data.get("last_group")
+        await state.update_data(files=files, last_group=gid)
+        n = len(files)
+    if notify:
+        await message.answer(f"📎 {n} ta fayl qabul qilindi. Yana yuboring yoki \"✅ Tayyor\" ni bosing.", reply_markup=TOOL_KB)
+
+
+def images_to_pdf(blobs: list):
+    import fitz  # PyMuPDF
+    doc = fitz.open()
+    skipped = 0
+    for name, raw in blobs:
+        try:
+            ext = name.rsplit(".", 1)[-1].lower() if "." in name else "jpg"
+            img = fitz.open(stream=raw, filetype=ext)
+            page_pdf = fitz.open("pdf", img.convert_to_pdf())
+            img.close()
+            doc.insert_pdf(page_pdf)
+            page_pdf.close()
+        except Exception:
+            logging.exception("Rasmni PDF ga qo'shib bo'lmadi: %s", name)
+            skipped += 1
+    if len(doc) == 0:
+        doc.close()
+        raise RuntimeError("Birorta rasm o'qilmadi")
+    out = doc.tobytes()
+    doc.close()
+    return out, skipped
+
+
+def make_zip(blobs: list) -> bytes:
+    buf = io.BytesIO()
+    seen = {}
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, raw in blobs:
+            name = os.path.basename(name) or "fayl"
+            seen[name] = seen.get(name, 0) + 1
+            if seen[name] > 1:
+                base, dot, ext = name.rpartition(".")
+                name = f"{base}_{seen[name]}.{ext}" if dot else f"{name}_{seen[name]}"
+            z.writestr(name, raw)
+    return buf.getvalue()
+
+
+@dp.callback_query(StateFilter(Tool.pdf, Tool.zip), F.data.startswith("tl:"))
+async def tool_done(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    act = call.data.split(":", 1)[1]
+    is_pdf = await state.get_state() == Tool.pdf.state
+    files = (await state.get_data()).get("files", [])
+    message = call.message
+    if act == "cancel":
+        await state.clear()
+        return await message.answer("✖️ Bekor qilindi.\n" + MENU_HINT, reply_markup=MAIN_MENU)
+    if not files:
+        return await message.answer("Avval kamida bitta fayl yuboring.")
+    uid = call.from_user.id
+    if uid in _busy:
+        return await message.answer("⏳ Oldingi buyurtmangiz hali tayyorlanmoqda, biroz kuting.")
+    await state.clear()
+    _busy.add(uid)
+    note = await message.answer("⏳ Tayyorlanmoqda...")
+    try:
+        blobs = []
+        for f in files:
+            buf = await bot.download(f["id"])
+            blobs.append((f["name"], buf.read()))
+        if is_pdf:
+            pdf, skipped = await asyncio.to_thread(images_to_pdf, blobs)
+            cap = "🖼➡️📄 PDF tayyor!" + (f"\n⚠️ {skipped} ta rasm o'qilmadi." if skipped else "")
+            await message.answer_document(types.BufferedInputFile(pdf, filename="rasmlar.pdf"), caption=cap,
+                                          reply_markup=MAIN_MENU)
+        else:
+            raw = await asyncio.to_thread(make_zip, blobs)
+            if len(raw) > 49 * 1024 * 1024:
+                raise RuntimeError("ZIP 50 MB dan katta")
+            await message.answer_document(types.BufferedInputFile(raw, filename="fayllar.zip"),
+                                          caption="🗜 ZIP tayyor!", reply_markup=MAIN_MENU)
+    except Exception:
+        logging.exception("Vositada xatolik")
+        await message.answer("❌ Fayllarni tayyorlab bo'lmadi. Qayta urinib ko'ring.", reply_markup=MAIN_MENU)
+    finally:
+        _busy.discard(uid)
+        await safe_delete(message.chat.id, note.message_id)
+
+
+# --- HUJJAT TAYYORLASH ---
+@dp.message(F.text.in_(set(TASKS) | TASK_ALIAS_KEYS))
 async def task_menu(message: types.Message, state: FSMContext):
     key = BTN_ALIASES.get(message.text, message.text)
     task = TASKS[key]
+    pr = await db.price(task["id"])
     await state.set_state(Task.topic)
     await state.update_data(task=key)
     await message.answer(
         f"{task['icon']} <b>{task['name']}</b>\n"
-        f"<i>{task['about']}</i>\n\n"
+        f"<i>{task['about']}</i>\n"
+        f"💰 Narxi: <b>{money(pr)}</b> so'm\n\n"
         "✍️ <b>Qaysi mavzuda tayyorlamoqchisiz?</b>\n"
         f"Mavzuni yozib yuboring. Masalan: <code>{task['example']}</code>",
         parse_mode="HTML",
         reply_markup=MAIN_MENU,
     )
 
-
-_busy = set()  # bir foydalanuvchi bir vaqtda faqat bitta hujjat buyurtma qila oladi
 
 FORMATS = {"pdf": "📄 PDF", "img": "🖼 Rasm", "txt": "💬 Matn"}
 FORMAT_KB = types.InlineKeyboardMarkup(inline_keyboard=[
@@ -711,13 +1370,45 @@ async def task_topic(message: types.Message, state: FSMContext):
         await state.clear()
         return await message.answer(MENU_HINT, reply_markup=MAIN_MENU)
     await state.update_data(topic=topic)
+    await state.set_state(Task.lang)
+    await message.answer(
+        f"{task['icon']} <b>{task['name']}</b>\n📌 Mavzu: <b>{E(topic)}</b>\n\n🌐 Qaysi tilda tayyorlansin?",
+        parse_mode="HTML", reply_markup=LANG_KB,
+    )
+
+
+@dp.message(StateFilter(Task.lang))
+async def task_lang_reminder(message: types.Message):
+    await message.answer("👆 Yuqoridagi tugmalardan tilni tanlang", reply_markup=LANG_KB)
+
+
+@dp.callback_query(StateFilter(Task.lang), F.data.startswith("lng:"))
+async def task_lang(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    code = call.data.split(":", 1)[1]
+    message = call.message
+    try:
+        await message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    if code == "cancel":
+        await state.clear()
+        return await message.answer("✖️ Bekor qilindi.\n" + MENU_HINT, reply_markup=MAIN_MENU)
+    data = await state.get_data()
+    task = TASKS.get(data.get("task"))
+    if code not in LANGS or not task or not data.get("topic"):
+        await state.clear()
+        return await message.answer(MENU_HINT, reply_markup=MAIN_MENU)
+    await state.update_data(lang=code)
     await state.set_state(Task.fmt)
+    pr = await db.price(task["id"])
     await message.answer(
         f"{task['icon']} <b>{task['name']}</b>\n"
-        f"📌 Mavzu: <b>{E(topic)}</b>\n\n"
+        f"📌 Mavzu: <b>{E(data['topic'])}</b>\n"
+        f"🌐 Til: <b>{LANGS[code][0]}</b>\n"
+        f"💰 Narxi: <b>{money(pr)}</b> so'm\n\n"
         "Qaysi ko'rinishda olmoqchisiz?",
-        parse_mode="HTML",
-        reply_markup=FORMAT_KB,
+        parse_mode="HTML", reply_markup=FORMAT_KB,
     )
 
 
@@ -727,7 +1418,6 @@ async def task_fmt_reminder(message: types.Message):
 
 
 def render_images(pdf_bytes: bytes) -> list:
-    """PDF sahifalarini PNG rasmlarga aylantiradi."""
     import fitz  # PyMuPDF
     images = []
     with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
@@ -737,7 +1427,7 @@ def render_images(pdf_bytes: bytes) -> list:
 
 
 async def send_images(message: types.Message, images: list, caption: str):
-    for start in range(0, len(images), 10):  # Telegram albomida ko'pi bilan 10 ta rasm
+    for start in range(0, len(images), 10):
         batch = images[start:start + 10]
         media = [
             types.InputMediaPhoto(
@@ -778,6 +1468,7 @@ async def task_format(call: types.CallbackQuery, state: FSMContext):
     fmt = call.data.split(":", 1)[1]
     data = await state.get_data()
     task, topic = TASKS.get(data.get("task")), data.get("topic")
+    lang = data.get("lang") if data.get("lang") in LANGS else "uz"
     await state.clear()
     await call.answer()
     message = call.message
@@ -793,6 +1484,20 @@ async def task_format(call: types.CallbackQuery, state: FSMContext):
     if uid in _busy:
         return await message.answer("⏳ Oldingi buyurtmangiz hali tayyorlanmoqda, biroz kuting.")
 
+    # Hisobdan yechish (xatolik bo'lsa pul qaytariladi)
+    pr = await db.price(task["id"])
+    order = None
+    if pr > 0:
+        order = await db.charge(uid, pr, task["id"], topic)
+        if order is None:
+            acc = await db.get_account(uid)
+            have = (acc["balance"] + acc["bonus"]) if acc else 0
+            kb = types.InlineKeyboardMarkup(inline_keyboard=[[
+                types.InlineKeyboardButton(text="➕ Hisobni to'ldirish", callback_data="topup")]])
+            return await message.answer(
+                f"💰 Hisobingizda mablag' yetarli emas.\nNarxi: {money(pr)} so'm, hisobingiz: {money(have)} so'm.",
+                reply_markup=kb)
+
     _busy.add(uid)
     progress = await message.answer(_progress(task, topic, fmt, 0), parse_mode="HTML")
     caption = (
@@ -800,9 +1505,14 @@ async def task_format(call: types.CallbackQuery, state: FSMContext):
         f"📌 <b>{E(topic)}</b>\n\n"
         "<i>Topshirishdan oldin o'qib chiqing va faktlarni tekshiring.</i>"
     )
+    delivered = False
     try:
         await bot.send_chat_action(message.chat.id, "typing")
-        text = await call_ai(task["prompt"].format(topic=topic) + FORMAT_RULES, max_tokens=task["max_tokens"])
+        prompt = task["prompt"].format(topic=topic) + format_rules(lang, task.get("plain", False))
+        route = await db.get_route(task["id"])
+        text = await call_ai(prompt, max_tokens=task["max_tokens"], provider=route)
+        if task.get("crossword"):
+            text = await asyncio.to_thread(build_crossword, text, lang)
         if len(text.strip()) < 200:
             raise RuntimeError(f"AI juda qisqa javob qaytardi: {text[:200]!r}")
 
@@ -811,36 +1521,49 @@ async def task_format(call: types.CallbackQuery, state: FSMContext):
             await send_long(message, text)
             await safe_delete(message.chat.id, progress.message_id)
             await message.answer(caption, parse_mode="HTML", reply_markup=MAIN_MENU)
-            return
-
-        await _edit(progress, _progress(task, topic, fmt, 1))
-        pdf_bytes = await asyncio.to_thread(pdf_maker.build_pdf, task["name"], topic, text, task.get("slides", False))
-        if fmt == "img":
-            try:
-                images = await asyncio.to_thread(render_images, pdf_bytes)
+            delivered = True
+        else:
+            await _edit(progress, _progress(task, topic, fmt, 1))
+            pdf_bytes = await asyncio.to_thread(pdf_maker.build_pdf, task["name"], topic, text, task.get("slides", False))
+            if fmt == "img":
+                try:
+                    images = await asyncio.to_thread(render_images, pdf_bytes)
+                    await _edit(progress, _progress(task, topic, fmt, 2))
+                    await bot.send_chat_action(message.chat.id, "upload_photo")
+                    await send_images(message, images, None)
+                    await safe_delete(message.chat.id, progress.message_id)
+                    await message.answer(caption, parse_mode="HTML", reply_markup=MAIN_MENU)
+                    delivered = True
+                except Exception:
+                    logging.exception("Rasmga aylantirishda xatolik, PDF yuboriladi")
+                    caption += "\n\n⚠️ Rasm tayyorlab bo'lmadi, PDF ko'rinishida yuborildi."
+            if not delivered:
                 await _edit(progress, _progress(task, topic, fmt, 2))
-                await bot.send_chat_action(message.chat.id, "upload_photo")
-                await send_images(message, images, None)
+                await bot.send_chat_action(message.chat.id, "upload_document")
+                await message.answer_document(
+                    types.BufferedInputFile(pdf_bytes, filename=pdf_maker.safe_filename(topic, task["name"])),
+                    caption=caption, parse_mode="HTML", reply_markup=MAIN_MENU,
+                )
                 await safe_delete(message.chat.id, progress.message_id)
-                await message.answer(caption, parse_mode="HTML", reply_markup=MAIN_MENU)
-                return
-            except Exception:
-                logging.exception("Rasmga aylantirishda xatolik, PDF yuboriladi")
-                caption += "\n\n⚠️ Rasm tayyorlab bo'lmadi, PDF ko'rinishida yuborildi."
-
-        await _edit(progress, _progress(task, topic, fmt, 2))
-        await bot.send_chat_action(message.chat.id, "upload_document")
-        await message.answer_document(
-            types.BufferedInputFile(pdf_bytes, filename=pdf_maker.safe_filename(topic, task["name"])),
-            caption=caption, parse_mode="HTML", reply_markup=MAIN_MENU,
-        )
-        await safe_delete(message.chat.id, progress.message_id)
+                delivered = True
     except Exception as e:
         logging.exception("%s tayyorlashda xatolik", task["name"])
         await safe_delete(message.chat.id, progress.message_id)
-        await message.answer(user_error_text(e), reply_markup=MAIN_MENU)
+        text_err = user_error_text(e)
+        if order is not None and await db.refund(order):
+            text_err += f"\n💰 {money(pr)} so'm hisobingizga qaytarildi."
+        await message.answer(text_err, reply_markup=MAIN_MENU)
     finally:
         _busy.discard(uid)
+
+    if delivered and order is not None:
+        try:
+            res = await db.pay_referrer(order)
+            if res:
+                ref_uid, bonus = res
+                await bot.send_message(ref_uid, f"🎁 Taklif qilgan obunachingiz ish tayyorladi: +{money(bonus)} so'm bonus!")
+        except Exception:
+            logging.exception("Referal bonusini berishda xatolik")
 
 
 @dp.callback_query(F.data.startswith("fmt:"))
@@ -848,14 +1571,19 @@ async def stale_format(call: types.CallbackQuery):
     await call.answer("Bu so'rov eskirgan. Menyudan qaytadan tanlang.", show_alert=True)
 
 
+@dp.callback_query(F.data.startswith("lng:"))
+async def stale_lang(call: types.CallbackQuery):
+    await call.answer("Bu so'rov eskirgan. Menyudan qaytadan tanlang.", show_alert=True)
+
+
 @dp.message()
 async def handle_other(message: types.Message, state: FSMContext):
-    # Bot erkin suhbat qilmaydi: faqat menyu tugmalari va buyruqlar ishlaydi
     if (message.text or "").startswith("/"):
         return await message.answer("Bunday buyruq yo'q. " + MENU_HINT, reply_markup=MAIN_MENU)
     await message.answer(MENU_HINT, reply_markup=MAIN_MENU)
 
 
+# --- VEB SERVER (Render uchun ping) ---
 async def handle_ping(request):
     return web.Response(text="Bot ishlayapti!")
 
@@ -869,7 +1597,6 @@ async def web_server():
 
 
 async def keep_awake():
-    """Render bepul tarifi 15 daqiqa kirish so'rovisiz uxlab qolmasligi uchun har 4 daqiqada o'ziga so'rov yuboradi."""
     if not SELF_URL:
         logging.warning("RENDER_EXTERNAL_URL yo'q: o'ziga ping o'chirilgan")
         return
@@ -889,10 +1616,17 @@ async def keep_awake():
 async def set_commands():
     user_cmds = [
         types.BotCommand(command="start", description="Asosiy menyu"),
+        types.BotCommand(command="hisob", description="Hisobim va to'lov"),
+        types.BotCommand(command="referal", description="Referal havolam"),
         types.BotCommand(command="cancel", description="Jarayonni to'xtatish"),
         types.BotCommand(command="myid", description="Telegram ID ni ko'rish"),
     ]
     admin_cmds = user_cmds + [
+        types.BotCommand(command="stat", description="Statistika"),
+        types.BotCommand(command="narx", description="Vazifa narxlarini belgilash"),
+        types.BotCommand(command="pul", description="Hisobga pul: /pul ID summa"),
+        types.BotCommand(command="ai", description="Vazifalarni Groq/OpenRouter ga bo'lish"),
+        types.BotCommand(command="karta", description="To'lov kartasini kiritish"),
         types.BotCommand(command="allow", description="Ruxsat berish: /allow ID"),
         types.BotCommand(command="block", description="Bloklash: /block ID"),
         types.BotCommand(command="users", description="Foydalanuvchilar ro'yxati"),
@@ -909,6 +1643,10 @@ async def set_commands():
 async def main():
     logging.basicConfig(level=logging.INFO, stream=sys.stdout)
     print("🤖 Ta'lim boti ishga tushdi...", flush=True)
+
+    await db.init()
+    if not (GROQ_API_KEY and OPENROUTER_API_KEY):
+        logging.warning("Groq yoki OpenRouter kaliti yo'q: vazifalar mavjud bittasi orqali bajariladi")
 
     background = [asyncio.create_task(web_server()), asyncio.create_task(keep_awake())]
     try:

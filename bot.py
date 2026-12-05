@@ -91,10 +91,13 @@ async def referral_count(uid: int) -> int:
     return await pool.fetchval("SELECT COUNT(*) FROM accounts WHERE ref_by=$1", uid)
 
 
-async def credit(uid: int, amount: int) -> int:
+async def credit(uid: int, amount: int, field: str = "balance") -> int:
+    """field: 'balance' (asosiy) yoki 'bonus'. Manfiy summa ayiradi."""
+    if field not in ("balance", "bonus"):
+        raise ValueError(field)
     return await pool.fetchval(
-        "INSERT INTO accounts(uid, balance, created) VALUES($1,$2,$3) "
-        "ON CONFLICT(uid) DO UPDATE SET balance=accounts.balance+$2 RETURNING balance",
+        f"INSERT INTO accounts(uid, {field}, created) VALUES($1,$2,$3) "
+        f"ON CONFLICT(uid) DO UPDATE SET {field}=accounts.{field}+$2 RETURNING {field}",
         uid, amount, int(time.time()))
 
 
@@ -687,7 +690,15 @@ async def account_middleware(handler, event, data):
             if len(parts) > 1 and parts[1].startswith("ref_") and parts[1][4:].isdigit():
                 ref = int(parts[1][4:])
         try:
-            await db.ensure_account(user.id, ref)
+            created = await db.ensure_account(user.id, ref)
+            if created:
+                welcome = int(await db.get_setting("welcome") or 0)
+                if welcome > 0:
+                    await db.credit(user.id, welcome)
+                    try:
+                        await bot.send_message(user.id, f"🎁 Xush kelibsiz! Hisobingizga {money(welcome)} so'm bonus berildi.")
+                    except Exception:
+                        pass
         except Exception:
             logging.exception("Hisob ochib bo'lmadi")
     return await handler(event, data)
@@ -1429,20 +1440,61 @@ async def card_handler(message: types.Message):
     await message.answer("✅ Saqlandi. Foydalanuvchilar to'lov paytida shuni ko'radi.")
 
 
-@dp.message(Command("pul"))
+def _id_from_reply(message: types.Message):
+    r = message.reply_to_message
+    if r is None:
+        return None
+    if r.forward_from:
+        return r.forward_from.id
+    for token in (r.text or r.caption or "").replace(")", " ").split():
+        if token.isdigit() and len(token) >= 5:
+            return int(token)
+    return None
+
+
+@dp.message(Command("add", "pul"))
 async def add_money_handler(message: types.Message):
+    """/add ID summa [bonus]: balansga pul qo'shadi. Manfiy summa ayiradi.
+    Admin xabariga (masalan, "Yangi foydalanuvchi ...") javob qilib: /add summa"""
     if not is_admin(message.from_user.id):
         return await message.answer("Bu buyruq faqat admin uchun.")
     parts = message.text.split()
-    if len(parts) != 3 or not parts[1].lstrip("-").isdigit() or not parts[2].lstrip("-").isdigit():
-        return await message.answer("Foydalanish: /pul <ID> <summa>")
-    uid, amount = int(parts[1]), int(parts[2])
-    bal = await db.credit(uid, amount)
-    await message.answer(f"✅ {uid} hisobiga {money(amount)} so'm qo'shildi. Balans: {money(bal)}")
-    try:
-        await bot.send_message(uid, f"💰 Hisobingiz {money(amount)} so'mga to'ldirildi. Balans: {money(bal)} so'm")
-    except Exception:
-        pass
+    field = "balance"
+    if parts and parts[-1].lower() in ("bonus", "balance"):
+        field = parts.pop().lower()
+    isnum = lambda x: x.lstrip("-").isdigit()
+    uid = amount = None
+    if len(parts) == 3 and isnum(parts[1]) and isnum(parts[2]):
+        uid, amount = int(parts[1]), int(parts[2])
+    elif len(parts) == 2 and isnum(parts[1]):
+        uid, amount = _id_from_reply(message), int(parts[1])
+    if uid is None or amount is None:
+        return await message.answer(
+            "Foydalanish:\n/add ID summa  (asosiy balansga)\n/add ID summa bonus  (bonus balansiga)\n"
+            "Yoki foydalanuvchi xabariga javob qilib: /add summa\n\nMasalan: /add 123456789 5000")
+    bal = await db.credit(uid, amount, field)
+    nom = "bonus" if field == "bonus" else "asosiy balans"
+    await message.answer(f"✅ {uid}: {money(amount)} so'm ({nom}). Yangi {nom}: {money(bal)} so'm")
+    if amount > 0:
+        try:
+            await bot.send_message(uid, f"🎁 Hisobingizga {money(amount)} so'm qo'shildi. {nom.capitalize()}: {money(bal)} so'm")
+        except Exception:
+            pass
+
+
+@dp.message(Command("bonus"))
+async def welcome_bonus_handler(message: types.Message):
+    """/bonus summa: yangi foydalanuvchilarga avtomatik beriladigan xush kelibsiz bonusi (0 = o'chirish)."""
+    if not is_admin(message.from_user.id):
+        return await message.answer("Bu buyruq faqat admin uchun.")
+    parts = message.text.split()
+    if len(parts) == 2 and parts[1].isdigit():
+        await db.set_setting("welcome", parts[1])
+        return await message.answer(
+            f"✅ Yangi foydalanuvchilarga {money(int(parts[1]))} so'm beriladi." if int(parts[1]) > 0
+            else "✅ Xush kelibsiz bonusi o'chirildi.")
+    cur = int(await db.get_setting("welcome") or 0)
+    await message.answer(f"Hozirgi xush kelibsiz bonusi: {money(cur)} so'm\nO'zgartirish: /bonus 5000 (0 = o'chirish)")
 
 
 # --- BEPUL VOSITALAR: rasmlarni PDF qilish, ZIP qilish ---
@@ -1880,7 +1932,8 @@ async def set_commands():
     admin_cmds = user_cmds + [
         types.BotCommand(command="stat", description="Statistika"),
         types.BotCommand(command="narx", description="Vazifa narxlarini belgilash"),
-        types.BotCommand(command="pul", description="Hisobga pul: /pul ID summa"),
+        types.BotCommand(command="add", description="Balans qo'shish: /add ID summa"),
+        types.BotCommand(command="bonus", description="Yangi foydalanuvchi bonusi: /bonus 5000"),
         types.BotCommand(command="ai", description="Vazifalarni Groq/OpenRouter ga bo'lish"),
         types.BotCommand(command="karta", description="To'lov kartasini kiritish"),
         types.BotCommand(command="allow", description="Ruxsat berish: /allow ID"),

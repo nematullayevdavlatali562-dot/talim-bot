@@ -267,7 +267,8 @@ db = sys.modules[__name__]  # db.xxx chaqiruvlari shu faylning o'ziga qaraydi
 
 
 # --- TOKEN VA KALITLAR: faqat environment orqali beriladi (kodga yozilmaydi!) ---
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_BOT_TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN", "").strip() or os.getenv("BOT_TOKEN", "").strip()
+                      or os.getenv("TOKEN", "").strip())
 GEMINI_KEYS = [k.strip() for k in os.getenv("GEMINI_API_KEY", "").split(",") if k.strip()]
 _key_idx = 0
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "").strip() or "gemini-flash-lite-latest"
@@ -289,10 +290,19 @@ OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 OPENROUTER_MODELS = _models("OPENROUTER_MODEL", "openrouter/free")
 
-if not TELEGRAM_BOT_TOKEN or not (OPENROUTER_API_KEY or GROQ_API_KEY or GEMINI_KEYS):
-    raise SystemExit("TELEGRAM_BOT_TOKEN va AI kaliti (OPENROUTER_API_KEY, GROQ_API_KEY yoki GEMINI_API_KEY) topilmadi")
+_missing = []
+if not TELEGRAM_BOT_TOKEN:
+    _missing.append("TELEGRAM_BOT_TOKEN")
+if not (OPENROUTER_API_KEY or GROQ_API_KEY or GEMINI_KEYS):
+    _missing.append("OPENROUTER_API_KEY yoki GROQ_API_KEY")
 if not db.DATABASE_URL:
-    raise SystemExit("DATABASE_URL topilmadi (hisob, to'lov va referal uchun PostgreSQL kerak)")
+    _missing.append("DATABASE_URL")
+if _missing:
+    print("TOPILMADI:", ", ".join(_missing), flush=True)
+    print("Render bergan o'zgaruvchi nomlari (qiymatsiz):",
+          sorted(k for k in os.environ if any(w in k.upper() for w in ("TOKEN", "KEY", "DATABASE", "GROQ", "OPENROUTER"))),
+          flush=True)
+    raise SystemExit("Majburiy o'zgaruvchilar yo'q: " + ", ".join(_missing))
 
 TG_LIMIT = 4000
 RETRY_STATUSES = {429, 500, 502, 503, 504}

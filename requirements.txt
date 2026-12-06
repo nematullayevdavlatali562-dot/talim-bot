@@ -1,4 +1,4 @@
 aiogram>=3.13,<4
 aiohttp>=3.9
 pymupdf>=1.24
-asyncpg>=0.29
+asyncpg>=0.29 

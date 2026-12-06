@@ -28,7 +28,12 @@ E = html.escape
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 REF_PERCENT = int(os.getenv("REF_PERCENT", "10"))
 MIN_TOPUP = int(os.getenv("MIN_TOPUP", "5000"))
-WELCOME_DEFAULT = 50000
+
+# 🎁 Har bir foydalanuvchi uchun BEPUL buyurtmalar soni
+FREE_LIMIT = 10
+
+# Boshlang'ich balans (odatda 0 — 10 ta bepul buyurtma kifoya)
+WELCOME_DEFAULT = 0
 
 DEFAULT_PRICES = {
     "nazorat": 5000, "slayd": 5000, "referat": 7000, "kurs": 25000,
@@ -46,10 +51,14 @@ pool = None
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts(uid BIGINT PRIMARY KEY, balance BIGINT NOT NULL DEFAULT 0,
-  bonus BIGINT NOT NULL DEFAULT 0, ref_by BIGINT, ref_earned BIGINT NOT NULL DEFAULT 0, created BIGINT);
+  bonus BIGINT NOT NULL DEFAULT 0, ref_by BIGINT, ref_earned BIGINT NOT NULL DEFAULT 0,
+  free_used BIGINT NOT NULL DEFAULT 0, created BIGINT);
+ALTER TABLE accounts ADD COLUMN IF NOT EXISTS free_used BIGINT NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS prices(tur TEXT PRIMARY KEY, summa BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS orders(id BIGSERIAL PRIMARY KEY, uid BIGINT, tur TEXT, topic TEXT,
-  price BIGINT, from_bal BIGINT, from_bonus BIGINT, status TEXT DEFAULT 'ok', created BIGINT);
+  price BIGINT, from_bal BIGINT, from_bonus BIGINT, is_free BOOLEAN DEFAULT FALSE,
+  status TEXT DEFAULT 'ok', created BIGINT);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS is_free BOOLEAN DEFAULT FALSE;
 CREATE TABLE IF NOT EXISTS payments(id BIGSERIAL PRIMARY KEY, uid BIGINT, amount BIGINT,
   status TEXT DEFAULT 'new', chek TEXT, created BIGINT);
 ALTER TABLE payments ADD COLUMN IF NOT EXISTS chek TEXT;
@@ -59,6 +68,7 @@ CREATE TABLE IF NOT EXISTS pending_ref(uid BIGINT PRIMARY KEY, amount BIGINT NOT
 CREATE TABLE IF NOT EXISTS mandatory_channels(chat_id TEXT PRIMARY KEY, title TEXT NOT NULL,
   invite_link TEXT, added BIGINT NOT NULL);
 """
+
 
 # ============================================================
 #   DB LAYER
@@ -75,6 +85,7 @@ async def init():
                             tur, summa)
         await c.execute("INSERT INTO settings(key, val) VALUES('welcome',$1) "
                         "ON CONFLICT DO NOTHING", str(WELCOME_DEFAULT))
+        logging.info("FREE_LIMIT=%d, WELCOME_DEFAULT=%d", FREE_LIMIT, WELCOME_DEFAULT)
 
 
 async def ensure_account(uid, ref=None):
@@ -96,6 +107,13 @@ async def ensure_account(uid, ref=None):
 
 async def get_account(uid):
     return await pool.fetchrow("SELECT * FROM accounts WHERE uid=$1", uid)
+
+
+async def get_free_remaining(uid):
+    v = await pool.fetchval("SELECT free_used FROM accounts WHERE uid=$1", uid)
+    if v is None:
+        return FREE_LIMIT
+    return max(0, FREE_LIMIT - int(v))
 
 
 async def referral_count(uid):
@@ -128,38 +146,68 @@ async def all_prices():
     return d
 
 
-async def charge(uid, amount, tur, topic):
+async def charge_or_free(uid, pr, tur, topic):
+    """
+    Atomar: avval BEPUL urinishni ishlatishga harakat qiladi.
+    Bepul tugagan bo'lsa — balansdan yechadi.
+    Returns: (order_id, was_free) yoki (None, False) agar mablag' ham, bepul ham yo'q.
+    """
     async with pool.acquire() as c, c.transaction():
-        r = await c.fetchrow("SELECT balance, bonus FROM accounts WHERE uid=$1 FOR UPDATE", uid)
-        if not r or r["balance"] + r["bonus"] < amount:
-            return None
-        fb = min(r["balance"], amount)
-        bn = amount - fb
+        r = await c.fetchrow(
+            "SELECT balance, bonus, free_used FROM accounts WHERE uid=$1 FOR UPDATE", uid)
+        if not r:
+            return None, False
+
+        # 1️⃣ Bepul urinish bormi?
+        if r["free_used"] < FREE_LIMIT:
+            await c.execute("UPDATE accounts SET free_used=free_used+1 WHERE uid=$1", uid)
+            order_id = await c.fetchval(
+                "INSERT INTO orders(uid,tur,topic,price,from_bal,from_bonus,is_free,created) "
+                "VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id",
+                uid, tur, topic[:200], 0, 0, 0, True, int(time.time()))
+            return order_id, True
+
+        # 2️⃣ Bepul tugagan — balansdan yechish
+        if r["balance"] + r["bonus"] < pr:
+            return None, False
+
+        fb = min(r["balance"], pr)
+        bn = pr - fb
         await c.execute("UPDATE accounts SET balance=balance-$1, bonus=bonus-$2 WHERE uid=$3",
                         fb, bn, uid)
-        return await c.fetchval(
-            "INSERT INTO orders(uid,tur,topic,price,from_bal,from_bonus,created) "
-            "VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id",
-            uid, tur, topic[:200], amount, fb, bn, int(time.time()))
+        order_id = await c.fetchval(
+            "INSERT INTO orders(uid,tur,topic,price,from_bal,from_bonus,is_free,created) "
+            "VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id",
+            uid, tur, topic[:200], pr, fb, bn, False, int(time.time()))
+        return order_id, False
 
 
 async def refund(order_id):
+    """Xatolik bo'lsa pulni yoki bepul urinishni qaytarish."""
     async with pool.acquire() as c, c.transaction():
-        o = await c.fetchrow("UPDATE orders SET status='refunded' WHERE id=$1 AND status='ok' "
-                             "RETURNING uid, from_bal, from_bonus", order_id)
+        o = await c.fetchrow(
+            "UPDATE orders SET status='refunded' WHERE id=$1 AND status='ok' "
+            "RETURNING uid, from_bal, from_bonus, price, is_free", order_id)
         if not o:
             return False
-        await c.execute("UPDATE accounts SET balance=balance+$1, bonus=bonus+$2 WHERE uid=$3",
-                        o["from_bal"], o["from_bonus"], o["uid"])
+        if o["is_free"] or o["price"] == 0:
+            await c.execute(
+                "UPDATE accounts SET free_used=GREATEST(free_used-1, 0) WHERE uid=$1",
+                o["uid"])
+        else:
+            await c.execute("UPDATE accounts SET balance=balance+$1, bonus=bonus+$2 WHERE uid=$3",
+                            o["from_bal"], o["from_bonus"], o["uid"])
         return True
 
 
 async def pay_referrer(order_id):
+    """Referal bonusi faqat pullik buyurtmalar uchun."""
     if REF_PERCENT <= 0:
         return None
     async with pool.acquire() as c, c.transaction():
-        o = await c.fetchrow("SELECT uid, price FROM orders WHERE id=$1", order_id)
-        if not o:
+        o = await c.fetchrow(
+            "SELECT uid, price, is_free FROM orders WHERE id=$1", order_id)
+        if not o or o["is_free"] or o["price"] <= 0:
             return None
         ref = await c.fetchval("SELECT ref_by FROM accounts WHERE uid=$1", o["uid"])
         bonus = o["price"] * REF_PERCENT // 100
@@ -236,6 +284,8 @@ async def stats():
         "users": await q("SELECT COUNT(*) FROM accounts"),
         "orders": await q("SELECT COUNT(*) FROM orders WHERE status='ok'"),
         "orders_today": await q("SELECT COUNT(*) FROM orders WHERE status='ok' AND created>$1", today),
+        "free_orders": await q("SELECT COUNT(*) FROM orders WHERE status='ok' AND is_free=TRUE"),
+        "paid_orders": await q("SELECT COUNT(*) FROM orders WHERE status='ok' AND is_free=FALSE"),
         "revenue": await q("SELECT COALESCE(SUM(price),0) FROM orders WHERE status='ok'"),
         "topups": await q("SELECT COALESCE(SUM(amount),0) FROM payments WHERE status='paid'"),
         "ref_total": await q("SELECT COALESCE(SUM(ref_earned),0) FROM accounts"),
@@ -779,9 +829,29 @@ TASKS = {
         "id": "slayd", "name": "Slayd", "icon": "🎞",
         "about": "8-10 ta slayd, har biri alohida sahifada",
         "example": "Quyosh sistemasi sayyoralari", "slides": True, "max_tokens": 4000,
-        "prompt": ("Taqdimot slaydlari: \"{topic}\".\n"
-                   "8-10 slayd. Har biri \"## Slayd N: sarlavha\" bilan boshlansin, 3-5 qisqa band. "
-                   "Birinchi slayd reja, oxirgisi xulosa. Slaydlar orasiga \"---\".\n"),
+        "prompt": (
+            "Quyidagi mavzu bo'yicha taqdimot tayyorla: \"{topic}\".\n\n"
+            "FAQAT quyidagi formatda yoz, boshqa hech narsa qo'shma:\n\n"
+            "## Slayd 1: Kirish\n"
+            "- birinchi band\n"
+            "- ikkinchi band\n"
+            "- uchinchi band\n"
+            "---\n"
+            "## Slayd 2: Asosiy qism\n"
+            "- band\n"
+            "- band\n"
+            "---\n"
+            "## Slayd 3: Xulosa\n"
+            "- band\n"
+            "- band\n\n"
+            "QAT'IY QOIDALAR:\n"
+            "1. Har bir slayd \"## Slayd N: sarlavha\" bilan boshlanadi (N = 1, 2, 3...)\n"
+            "2. Har bir slayd ostida 3-5 ta band \"- \" belgisi bilan\n"
+            "3. Slaydlar orasida albatta \"---\" qatori\n"
+            "4. Jami 8-10 ta slayd\n"
+            "5. Birinchi slayd — kirish, oxirgisi — xulosa\n"
+            "6. Boshqa matn, kirish so'zlari, izoh yozma\n"
+        ),
     },
     "📚 Referat": {
         "id": "referat", "name": "Referat", "icon": "📚",
@@ -920,7 +990,8 @@ async def prices_text():
     lines = [f"{t['icon']} {t['name']}: <b>{money(pr.get(t['id'], 0))}</b> so'm"
              for t in TASKS.values()]
     return ("💲 <b>Narxlar</b>\n\n" + "\n".join(lines)
-            + "\n\n🛠 PDF va ZIP vositalari: <b>bepul</b>")
+            + f"\n\n🎁 <b>Birinchi {FREE_LIMIT} ta buyurtma BEPUL!</b>"
+            + "\n🛠 PDF va ZIP vositalari: <b>bepul</b>")
 
 # ============================================================
 #   MAJBURIY KANALLAR — KESH VA TEKSHIRISH
@@ -1226,6 +1297,8 @@ async def start_handler(message, state):
     await state.clear()
     name = E(message.from_user.first_name or "")
     greeting = f", <b>{name}</b>" if name else ""
+
+    free_left = await db.get_free_remaining(message.from_user.id)
     welcome = (
         f"👋 <b>Assalomu alaykum{greeting}!</b>\n\n"
         "🤖 <b>Homework pro</b> — 13 tilda o'quv hujjatlarini tayyorlaydi\n\n"
@@ -1238,9 +1311,17 @@ async def start_handler(message, state):
         "├ 🛠 Rasmlarni PDF, fayllarni ZIP qilish (bepul)\n"
         "├ 👥 Referal dasturi (har bir ish uchun bonus)\n"
         "└ 💳 Hisobni to'ldirish\n\n"
-        "🎁 <b>Boshlang'ich balans: 50 000 so'm</b>\n\n"
-        "🚀 <i>Boshlash uchun menyudan bo'limni tanlang</i>"
     )
+    if free_left > 0:
+        welcome += (f"🎁 <b>Sizga {FREE_LIMIT} ta BEPUL buyurtma berildi!</b>\n"
+                    f"├ Qoldi: <b>{free_left} ta</b>\n"
+                    f"└ Istalgan hujjatni bepul tayyorlang\n\n")
+    else:
+        welcome += (f"🎁 Bepul buyurtmalar tugagan.\n"
+                    f"💳 Hisobni to'ldirib davom eting.\n\n")
+
+    welcome += "🚀 <i>Boshlash uchun menyudan bo'limni tanlang</i>"
+
     missing = await check_subs(message.from_user.id)
     if missing:
         return await message.answer(welcome + "\n\n" + sub_text(missing),
@@ -1284,19 +1365,28 @@ async def subcheck_handler(call):
 @dp.message(Command("hisob"))
 async def account_handler(message, state):
     await state.clear()
-    acc = await db.get_account(message.from_user.id)
+    uid = message.from_user.id
+    acc = await db.get_account(uid)
     balance = acc["balance"] if acc else 0
     bonus = acc["bonus"] if acc else 0
     total = balance + bonus
+    free_left = await db.get_free_remaining(uid)
+
     kb = types.InlineKeyboardMarkup(inline_keyboard=[
         [types.InlineKeyboardButton(text="➕ Hisobni to'ldirish", callback_data="topup")],
         [types.InlineKeyboardButton(text="💲 Narxlar", callback_data="prices")],
     ])
+
+    free_line = (f"├ 🎁 Bepul: <b>{free_left}/{FREE_LIMIT}</b> ta qoldi\n"
+                 if free_left > 0 else
+                 f"├ 🎁 Bepul: <b>tugagan</b>\n")
+
     await message.answer(
         f"💰 <b>Hisobingiz</b>\n\n"
+        f"{free_line}"
         f"├ Balans: <b>{money(total)}</b> so'm\n"
         f"└ Sarflash uchun tayyor\n\n"
-        f"<i>Narxlarni ko'rish uchun \"💲 Narxlar\" tugmasini bosing.</i>",
+        f"<i>Bepul urinishlar avtomatik ishlatiladi. Tugagach, balansdan yechiladi.</i>",
         parse_mode="HTML", reply_markup=kb)
 
 
@@ -1408,14 +1498,16 @@ async def referral_handler(message, state):
     count = await db.referral_count(uid)
     link = f"https://t.me/{await bot_username()}?start=ref_{uid}"
     total = ((acc["balance"] if acc else 0) + (acc["bonus"] if acc else 0))
+    free_left = await db.get_free_remaining(uid)
     await message.answer(
         "👥 <b>Referal dasturi</b>\n\n"
         f"Sizning havolangiz:\n<code>{link}</code>\n\n"
-        f"Har bir do'stingiz tayyorlagan ish uchun sizga <b>{db.REF_PERCENT}%</b> balansga qo'shiladi.\n\n"
+        f"Har bir do'stingiz tayyorlagan <b>pullik</b> ish uchun sizga "
+        f"<b>{db.REF_PERCENT}%</b> balansga qo'shiladi.\n\n"
         f"├ 👤 Taklif qilinganlar: <b>{count}</b>\n"
         f"├ 💵 Jami ishlagan: <b>{money(acc['ref_earned'] if acc else 0)}</b> so'm\n"
-        f"└ 💰 Hozirgi balans: <b>{money(total)}</b> so'm\n\n"
-        f"<i>Bonus avtomatik balansga qo'shiladi.</i>",
+        f"├ 💰 Hozirgi balans: <b>{money(total)}</b> so'm\n"
+        f"└ 🎁 Bepul: <b>{free_left}/{FREE_LIMIT}</b> ta qoldi",
         parse_mode="HTML", reply_markup=MAIN_MENU)
 
 # ============================================================
@@ -1430,9 +1522,79 @@ async def stat_handler(message):
         "📊 <b>Statistika</b>\n\n"
         f"👤 Hisoblar: <b>{s['users']}</b>\n"
         f"📄 Buyurtmalar: <b>{s['orders']}</b> (24 soat: {s['orders_today']})\n"
+        f"├ 🎁 Bepul: <b>{s['free_orders']}</b>\n"
+        f"└ 💰 Pullik: <b>{s['paid_orders']}</b>\n"
         f"💵 Summa: <b>{money(s['revenue'])}</b> so'm\n"
         f"💳 To'ldirilgan: <b>{money(s['topups'])}</b> so'm (kutayotgan: {s['topup_pending']})\n"
         f"👥 Referal: <b>{money(s['ref_total'])}</b> so'm",
+        parse_mode="HTML")
+
+
+@dp.message(Command("balans"))
+async def balance_check_handler(message):
+    """/balans — barcha foydalanuvchilar balans holati."""
+    if not is_admin(message.from_user.id):
+        return await message.answer("Faqat admin uchun.")
+
+    parts = message.text.split()
+    if len(parts) == 2 and parts[1].isdigit():
+        uid = int(parts[1])
+        acc = await db.get_account(uid)
+        if not acc:
+            return await message.answer(f"❌ {uid} topilmadi.")
+        free_left = await db.get_free_remaining(uid)
+        return await message.answer(
+            f"👤 <b>{uid}</b>\n"
+            f"├ Balans: <b>{money(acc['balance'])}</b> so'm\n"
+            f"├ Bonus: <b>{money(acc['bonus'])}</b> so'm\n"
+            f"├ 🎁 Bepul: <b>{free_left}/{FREE_LIMIT}</b>\n"
+            f"├ Jami: <b>{money(acc['balance'] + acc['bonus'])}</b> so'm\n"
+            f"├ Ref by: {acc['ref_by'] or '—'}\n"
+            f"└ Ref earned: {money(acc['ref_earned'])} so'm",
+            parse_mode="HTML")
+
+    row = await db.pool.fetchrow(
+        "SELECT COUNT(*) AS n, "
+        "COALESCE(SUM(balance),0) AS b, "
+        "COALESCE(SUM(bonus),0) AS bn, "
+        "COALESCE(SUM(balance + bonus),0) AS t, "
+        "COALESCE(SUM(free_used),0) AS fu, "
+        "COUNT(*) FILTER (WHERE free_used < $1) AS free_active, "
+        "COUNT(*) FILTER (WHERE balance + bonus = 0 AND free_used >= $1) AS zero_broke "
+        "FROM accounts", FREE_LIMIT)
+    await message.answer(
+        f"📊 <b>Balanslar holati</b>\n\n"
+        f"👥 Jami hisoblar: <b>{row['n']}</b>\n"
+        f"├ Balans summasi: <b>{money(row['b'])}</b> so'm\n"
+        f"├ Bonus summasi: <b>{money(row['bn'])}</b> so'm\n"
+        f"└ Jami pul: <b>{money(row['t'])}</b> so'm\n\n"
+        f"🎁 <b>Bepul buyurtmalar:</b>\n"
+        f"├ Ishlatilgan (jami): <b>{row['fu']}</b>\n"
+        f"├ Hali bepul bor: <b>{row['free_active']}</b> ta foydalanuvchi\n"
+        f"└ Bepul+pul tugagan: <b>{row['zero_broke']}</b> ta\n\n"
+        f"<i>Tekshirish: /balans &lt;ID&gt;</i>",
+        parse_mode="HTML")
+
+
+@dp.message(Command("resetfree"))
+async def resetfree_handler(message):
+    """/resetfree <ID> — foydalanuvchi bepul hisoblagichini 0 ga tushirish."""
+    if not is_admin(message.from_user.id):
+        return await message.answer("Faqat admin uchun.")
+    parts = message.text.split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        return await message.answer(
+            "Foydalanish: /resetfree &lt;ID&gt;\n"
+            f"Bu foydalanuvchiga yana {FREE_LIMIT} ta bepul buyurtma beradi.",
+            parse_mode="HTML")
+    uid = int(parts[1])
+    acc = await db.get_account(uid)
+    if not acc:
+        return await message.answer(f"❌ {uid} topilmadi.")
+    await db.pool.execute("UPDATE accounts SET free_used=0 WHERE uid=$1", uid)
+    await message.answer(
+        f"✅ {uid} uchun bepul hisoblagich <b>0</b> ga tushirildi.\n"
+        f"Endi u yana <b>{FREE_LIMIT}</b> ta bepul buyurtma qila oladi.",
         parse_mode="HTML")
 
 
@@ -1599,12 +1761,24 @@ async def welcome_bonus_handler(message):
     parts = message.text.split()
     if len(parts) == 2 and parts[1].lstrip("-").isdigit():
         val = max(0, int(parts[1]))
-        await db.set_setting("welcome", str(val))
-        if val > 0:
+        if val == 0:
+            kb = types.InlineKeyboardMarkup(inline_keyboard=[[
+                types.InlineKeyboardButton(
+                    text="⚠️ Ha, 0 ga tushirish", callback_data="welcome_zero_yes"),
+                types.InlineKeyboardButton(
+                    text="✖️ Bekor qilish", callback_data="welcome_zero_no"),
+            ]])
             return await message.answer(
-                f"✅ Yangi foydalanuvchilarga <b>{money(val)} so'm</b> beriladi.",
-                parse_mode="HTML")
-        return await message.answer("✅ Boshlang'ich balans o'chirildi.")
+                "⚠️ <b>DIQQAT!</b>\n\n"
+                "Boshlang'ich balansni <b>0</b> ga tushirmoqchisiz.\n\n"
+                "Tasdiqlaysizmi?",
+                parse_mode="HTML", reply_markup=kb)
+        await db.set_setting("welcome", str(val))
+        return await message.answer(
+            f"✅ Yangi foydalanuvchilarga <b>{money(val)} so'm</b> qo'shimcha "
+            f"boshlang'ich balans beriladi (ustiga {FREE_LIMIT} ta bepul).",
+            parse_mode="HTML")
+
     cur = WELCOME_DEFAULT
     try:
         raw = await db.get_setting("welcome")
@@ -1612,9 +1786,36 @@ async def welcome_bonus_handler(message):
     except (ValueError, TypeError):
         cur = WELCOME_DEFAULT
     await message.answer(
-        f"🎁 Hozirgi boshlang'ich balans: <b>{money(cur)} so'm</b>\n\n"
-        f"O'zgartirish: <code>/bonus 100000</code>\n"
+        f"🎁 <b>Boshlang'ich sozlamalar</b>\n\n"
+        f"├ Bepul buyurtmalar: <b>{FREE_LIMIT}</b> (kod ichida)\n"
+        f"└ Boshlang'ich balans: <b>{money(cur)} so'm</b>\n\n"
+        f"O'zgartirish: <code>/bonus 50000</code>\n"
         f"O'chirish: <code>/bonus 0</code>", parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "welcome_zero_yes")
+async def welcome_zero_confirm(call):
+    if not is_admin(call.from_user.id):
+        return await call.answer("Faqat admin uchun", show_alert=True)
+    await db.set_setting("welcome", "0")
+    await call.answer("✅ 0 ga tushirildi", show_alert=True)
+    try:
+        await call.message.edit_text(
+            "⚠️ Boshlang'ich balans <b>0</b> ga tushirildi.",
+            parse_mode="HTML")
+    except Exception:
+        pass
+
+
+@dp.callback_query(F.data == "welcome_zero_no")
+async def welcome_zero_cancel(call):
+    if not is_admin(call.from_user.id):
+        return await call.answer("Faqat admin uchun", show_alert=True)
+    await call.answer("✖️ Bekor qilindi")
+    try:
+        await call.message.delete()
+    except Exception:
+        pass
 
 # ============================================================
 #   MAJBURIY KANALLAR — ADMIN
@@ -1913,12 +2114,20 @@ async def task_menu(message, state):
     key = BTN_ALIASES.get(message.text, message.text)
     task = TASKS[key]
     pr = await db.price(task["id"])
+    free_left = await db.get_free_remaining(message.from_user.id)
+
+    if free_left > 0:
+        price_line = (f"💰 Narxi: <b>{money(pr)}</b> so'm\n"
+                      f"🎁 <b>BEPUL!</b> — {free_left}/{FREE_LIMIT} ta qoldi")
+    else:
+        price_line = f"💰 Narxi: <b>{money(pr)}</b> so'm"
+
     await state.set_state(Task.topic)
     await state.update_data(task=key)
     await message.answer(
         f"{task['icon']} <b>{task['name']}</b>\n"
         f"<i>{task['about']}</i>\n\n"
-        f"💰 Narxi: <b>{money(pr)}</b> so'm\n\n"
+        f"{price_line}\n\n"
         f"✍️ Mavzuni yozing. Masalan: <code>{task['example']}</code>",
         parse_mode="HTML", reply_markup=MAIN_MENU)
 
@@ -1977,11 +2186,19 @@ async def task_lang(call, state):
     await state.update_data(lang=code)
     await state.set_state(Task.fmt)
     pr = await db.price(task["id"])
+    free_left = await db.get_free_remaining(call.from_user.id)
+
+    if free_left > 0:
+        price_line = (f"💰 Narxi: <b>{money(pr)}</b> so'm\n"
+                      f"🎁 <b>BEPUL!</b> — {free_left}/{FREE_LIMIT} ta qoldi")
+    else:
+        price_line = f"💰 Narxi: <b>{money(pr)}</b> so'm"
+
     await message.answer(
         f"{task['icon']} <b>{task['name']}</b>\n"
         f"📌 Mavzu: <b>{E(data['topic'])}</b>\n"
         f"🌐 Til: <b>{LANGS[code][0]}</b>\n"
-        f"💰 Narxi: <b>{money(pr)}</b> so'm\n\n"
+        f"{price_line}\n\n"
         "Ko'rinishni tanlang:",
         parse_mode="HTML", reply_markup=FORMAT_KB)
 
@@ -2016,7 +2233,7 @@ async def send_images(message, images, caption):
             await message.answer_media_group(media)
 
 
-def _progress(task, topic, fmt, step):
+def _progress(task, topic, fmt, step, is_free=False):
     steps = ["✍️ Matn yozilmoqda", "🎨 Fayl bezatilmoqda", "📤 Yuborilmoqda"]
     if fmt == "txt":
         steps = ["✍️ Matn yozilmoqda", "📤 Yuborilmoqda"]
@@ -2024,8 +2241,9 @@ def _progress(task, topic, fmt, step):
              for i in range(len(steps))}
     lines = [f"{icons[i]} {name}" for i, name in enumerate(steps)]
     bar = "🟩" * step + ("🟨" if step < len(steps) else "") + "⬜" * max(0, len(steps) - step - 1)
+    free_badge = " · 🎁 <b>BEPUL</b>" if is_free else ""
     return (
-        f"{task['icon']} <b>{task['name']}</b> · {FORMATS[fmt]}\n"
+        f"{task['icon']} <b>{task['name']}</b> · {FORMATS[fmt]}{free_badge}\n"
         f"📌 <b>{E(topic)}</b>\n\n" + "\n".join(lines) + f"\n\n{bar}\n\n<i>⏱ Odatda 1-3 daqiqa</i>")
 
 
@@ -2062,26 +2280,32 @@ async def task_format(call, state):
     progress = None
     delivered = False
     pr = 0
+    is_free = False
     try:
         pr = await db.price(task["id"])
-        if pr > 0:
-            order = await db.charge(uid, pr, task["id"], topic)
-            if order is None:
-                acc = await db.get_account(uid)
-                have = (acc["balance"] + acc["bonus"]) if acc else 0
-                kb = types.InlineKeyboardMarkup(inline_keyboard=[[
-                    types.InlineKeyboardButton(text="➕ Hisobni to'ldirish",
-                                               callback_data="topup")]])
-                await message.answer(
-                    f"💰 Mablag' yetarli emas.\n"
-                    f"Narxi: <b>{money(pr)}</b> so'm, "
-                    f"balans: <b>{money(have)}</b> so'm.",
-                    parse_mode="HTML", reply_markup=kb)
-                return
+        order, is_free = await db.charge_or_free(uid, pr, task["id"], topic)
 
-        progress = await message.answer(_progress(task, topic, fmt, 0), parse_mode="HTML")
+        if order is None:
+            acc = await db.get_account(uid)
+            have = (acc["balance"] + acc["bonus"]) if acc else 0
+            free_left = await db.get_free_remaining(uid)
+            kb = types.InlineKeyboardMarkup(inline_keyboard=[[
+                types.InlineKeyboardButton(text="➕ Hisobni to'ldirish",
+                                           callback_data="topup")]])
+            await message.answer(
+                f"💰 Mablag' yetarli emas.\n\n"
+                f"├ Bepul: <b>{free_left}/{FREE_LIMIT}</b> ta qoldi\n"
+                f"├ Balans: <b>{money(have)}</b> so'm\n"
+                f"└ Narxi: <b>{money(pr)}</b> so'm\n\n"
+                f"<i>Bepul urinishlar tugagan. Hisobni to'ldiring.</i>",
+                parse_mode="HTML", reply_markup=kb)
+            return
+
+        progress = await message.answer(
+            _progress(task, topic, fmt, 0, is_free), parse_mode="HTML")
         caption = (
-            f"{task['icon']} <b>{task['name']}</b> tayyor!\n"
+            f"{task['icon']} <b>{task['name']}</b> tayyor!"
+            + (" 🎁 <b>BEPUL</b>" if is_free else "") + "\n"
             f"📌 <b>{E(topic)}</b>\n\n"
             "<i>Topshirishdan oldin o'qib chiqing va tekshiring.</i>")
 
@@ -2095,19 +2319,19 @@ async def task_format(call, state):
             raise RuntimeError(f"Juda qisqa: {text[:200]!r}")
 
         if fmt == "txt":
-            await _edit(progress, _progress(task, topic, fmt, 1))
+            await _edit(progress, _progress(task, topic, fmt, 1, is_free))
             await send_long(message, text)
             await safe_delete(message.chat.id, progress.message_id)
             await message.answer(caption, parse_mode="HTML", reply_markup=MAIN_MENU)
             delivered = True
         else:
-            await _edit(progress, _progress(task, topic, fmt, 1))
+            await _edit(progress, _progress(task, topic, fmt, 1, is_free))
             pdf_bytes = await asyncio.to_thread(
                 pdf_maker.build_pdf, task["name"], topic, text, task.get("slides", False))
             if fmt == "img":
                 try:
                     images = await asyncio.to_thread(render_images, pdf_bytes)
-                    await _edit(progress, _progress(task, topic, fmt, 2))
+                    await _edit(progress, _progress(task, topic, fmt, 2, is_free))
                     await bot.send_chat_action(message.chat.id, "upload_photo")
                     await send_images(message, images, None)
                     await safe_delete(message.chat.id, progress.message_id)
@@ -2117,7 +2341,7 @@ async def task_format(call, state):
                     logging.exception("Rasm xatosi, PDF yuboriladi")
                     caption += "\n\n⚠️ Rasm tayyorlanmadi, PDF yuborildi."
             if not delivered:
-                await _edit(progress, _progress(task, topic, fmt, 2))
+                await _edit(progress, _progress(task, topic, fmt, 2, is_free))
                 await bot.send_chat_action(message.chat.id, "upload_document")
                 await message.answer_document(
                     types.BufferedInputFile(
@@ -2131,12 +2355,15 @@ async def task_format(call, state):
             await safe_delete(message.chat.id, progress.message_id)
         text_err = user_error_text(e)
         if order is not None and await db.refund(order):
-            text_err += f"\n💰 {money(pr)} so'm qaytarildi."
+            if is_free:
+                text_err += "\n🎁 Bepul urinishingiz qaytarildi."
+            else:
+                text_err += f"\n💰 {money(pr)} so'm qaytarildi."
         await message.answer(text_err, reply_markup=MAIN_MENU)
     finally:
         _busy.discard(uid)
 
-    if delivered and order is not None:
+    if delivered and order is not None and not is_free:
         try:
             res = await db.pay_referrer(order)
             if res:
@@ -2234,13 +2461,15 @@ async def cleanup_caches():
 async def set_commands():
     user_cmds = [
         types.BotCommand(command="start", description="Asosiy menyu"),
-        types.BotCommand(command="hisob", description="Hisobim va to'lov"),
+        types.BotCommand(command="hisob", description="Hisobim va bepul urinishlar"),
         types.BotCommand(command="referal", description="Referal havolam"),
         types.BotCommand(command="cancel", description="Bekor qilish"),
         types.BotCommand(command="myid", description="Telegram ID"),
     ]
     admin_cmds = user_cmds + [
         types.BotCommand(command="stat", description="Statistika"),
+        types.BotCommand(command="balans", description="Balans holati"),
+        types.BotCommand(command="resetfree", description="Bepul: /resetfree ID"),
         types.BotCommand(command="narx", description="Narxlar"),
         types.BotCommand(command="add", description="Balans: /add ID summa"),
         types.BotCommand(command="bonus", description="Boshlang'ich balans"),
@@ -2263,7 +2492,7 @@ async def set_commands():
 
 async def main():
     logging.basicConfig(level=logging.INFO, stream=sys.stdout)
-    print("🤖 Homework pro bot ishga tushdi...", flush=True)
+    print(f"🤖 Homework pro bot ishga tushdi... FREE_LIMIT={FREE_LIMIT}", flush=True)
 
     await db.init()
     if not (GROQ_API_KEY and OPENROUTER_API_KEY):

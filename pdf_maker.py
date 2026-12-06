@@ -21,31 +21,61 @@ def _html_box(page, rect, html_str):
 
 
 def parse_slides(text):
-    """Slayd matnini (title, [body_lines]) ro'yxatiga aylantirish."""
+    """Slayd matnini MOSLASHUVCHAN ajratish.
+    AI formati buzsa ham (## yo'q, --- yo'q) to'g'ri ajratadi."""
+    # "Slayd N:" oldidan yangi qator qo'shish (agar yo'q bo'lsa)
+    text = re.sub(r'(?<!\n)(?=Slayd\s+\d+\s*[:.])', '\n', text, flags=re.IGNORECASE)
+
     slides = []
-    parts = re.split(r'\n\s*-{3,}\s*\n|\n(?=##\s*[Ss]layd)', text)
-    for part in parts:
-        part = part.strip()
-        if not part:
+    cur_title = ""
+    cur_body = []
+
+    def _flush():
+        if cur_title or cur_body:
+            slides.append((cur_title, cur_body[:]))
+
+    for line in text.splitlines():
+        s = line.strip()
+        if not s:
             continue
-        title = ""
-        body = []
-        for line in part.splitlines():
-            s = line.strip()
-            if not s:
-                continue
-            if s.startswith("#"):
-                t = s.lstrip("#").strip()
-                if not title:
-                    title = t
-                else:
-                    body.append(t)
-            elif s.startswith("- "):
-                body.append("• " + s[2:].strip())
-            else:
-                body.append(s)
-        if title or body:
-            slides.append((title, body))
+
+        # "---" yoki "----" — slayd ajratgich
+        if re.match(r'^-{3,}$', s):
+            _flush()
+            cur_title, cur_body = "", []
+            continue
+
+        # "## Slayd N: title" yoki "Slayd N: title" yoki "Slayd N. title"
+        m = re.match(r'^#*\s*Slayd\s+\d+\s*[:.\-]\s*(.*)$', s, re.IGNORECASE)
+        if m:
+            _flush()
+            cur_title = m.group(1).strip()
+            cur_body = []
+            continue
+
+        # "## title" yoki "# title"
+        if s.startswith('#'):
+            _flush()
+            cur_title = s.lstrip('#').strip()
+            cur_body = []
+            continue
+
+        # Yolg'iz raqam (artefakt) — o'tkazib yuborish
+        if s.isdigit():
+            continue
+
+        # Bullet
+        if s.startswith(('- ', '• ', '* ')):
+            cur_body.append('• ' + s.lstrip('-•* ').strip())
+        else:
+            cur_body.append(s)
+
+    _flush()
+
+    # Birinchi slaydda sarlavha bo'lmasa — "Kirish"
+    if slides and not slides[0][0]:
+        slides[0] = ("Kirish", slides[0][1])
+
     return slides
 
 
@@ -73,10 +103,12 @@ def parse_blocks(text):
 
 
 def _title_page(doc, task_name, topic, W, H):
-    """Titul sahifasi — sarlavha, mavzu, pastda bot nomi."""
+    """Titul sahifasi."""
     page = doc.new_page(width=W, height=H)
-    page.draw_rect(fitz.Rect(0, 0, W, 12), color=(0.1, 0.4, 0.7), fill=(0.1, 0.4, 0.7))
-    page.draw_rect(fitz.Rect(0, H - 12, W, H), color=(0.1, 0.4, 0.7), fill=(0.1, 0.4, 0.7))
+    page.draw_rect(fitz.Rect(0, 0, W, 12),
+                   color=(0.1, 0.4, 0.7), fill=(0.1, 0.4, 0.7))
+    page.draw_rect(fitz.Rect(0, H - 12, W, H),
+                   color=(0.1, 0.4, 0.7), fill=(0.1, 0.4, 0.7))
 
     _html_box(page, fitz.Rect(50, H * 0.28, W - 50, H * 0.42),
               f'<div style="font-size:26px;color:#1a5490;'
@@ -98,10 +130,9 @@ def _slide_page(doc, title, body_lines, W, H, num):
     """SLAYD sahifasi — ko'k sarlavha paneli bilan."""
     page = doc.new_page(width=W, height=H)
 
-    # ⬇️⬇️⬇️ SLAYDDAGI KO'K SARLAVHA PANELI ⬇️⬇️⬇️
+    # Yuqori ko'k panel
     page.draw_rect(fitz.Rect(0, 0, W, 70),
                    color=(0.1, 0.4, 0.7), fill=(0.1, 0.4, 0.7))
-
     # Pastki ko'k chiziq
     page.draw_rect(fitz.Rect(0, H - 8, W, H),
                    color=(0.1, 0.4, 0.7), fill=(0.1, 0.4, 0.7))
@@ -175,7 +206,8 @@ def build_pdf(task_name, topic, text, slides=False):
                     page_num += 1
                     y = 50
                 h = 15 + (len(line) // 70) * 15
-                _html_box(page, fitz.Rect(margin, y, W - margin, min(y + h, max_y)),
+                _html_box(page, fitz.Rect(margin, y, W - margin,
+                                          min(y + h, max_y)),
                           f'<p style="font-size:10.5px;line-height:1.5;'
                           f'margin:0;color:#222;">{html.escape(line)}</p>')
                 y += h + 5

@@ -212,4 +212,4 @@ def build_pdf(task_name, topic, text, slides=False):
                           f'margin:0;color:#222;">{html.escape(line)}</p>')
                 y += h + 5
 
-    return doc.tobytes()
+    return doc.tobytes() 
